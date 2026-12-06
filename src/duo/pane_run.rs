@@ -396,6 +396,29 @@ impl App {
                 return;
             }
         }
+        // combinations Radiance refuses (rad-yaml stops on the first, by flag name): name the
+        // pane's fields before that, and change nothing unless asked
+        if self.panes[p].is_rad() {
+            let bad = super::radiance::rad_combo_problems(&self.r_current_options(p));
+            if !bad.is_empty() {
+                let list = bad.iter().map(|b| format!("• {b}")).collect::<Vec<_>>().join("\n");
+                if bad.iter().all(|b| b.contains("Draft window")) && !self.panes[p].autoload {
+                    self.ask(
+                        &format!(
+                            "Radiance refuses these settings:\n\n{list}\n\nSet Draft window (next to Spec tokens) to fixed and load?\n(No: change nothing)"
+                        ),
+                        "yesno",
+                        super::app::Pending::LoadDraftWindowFixed(p),
+                    );
+                } else {
+                    self.msg(
+                        "error",
+                        &format!("Radiance refuses these settings, so nothing was started:\n\n{list}\n\nChange them in the pane (Draft window is next to Spec tokens; the rest are under Prefill & drafting)."),
+                    );
+                }
+                return;
+            }
+        }
         let (cmd, s) = match self.build_command(p) {
             Ok(x) => x,
             Err(e) => {
@@ -1353,7 +1376,10 @@ impl App {
     }
 
     /// Add app-generated lines to the log view (like Python's _append_log: not kept in `lines`).
+    /// LLM Duo's own lines (Fit's plan checks, notes): kept with the server output too, so Copy
+    /// log and Save log hold everything the window shows.
     pub fn append_log(&mut self, p: usize, lines: &[String]) {
+        self.panes[p].append_lines(lines);
         self.append_log_ui(p, lines);
     }
 

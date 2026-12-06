@@ -26,7 +26,7 @@ impl Settings {
         let path = Self::settings_file();
         let mut s = Settings { data: Map::new(), path: path.clone() };
         s.data.insert("global".into(), Value::Object(default_global()));
-        for k in ["models", "calib", "stats", "fleet"] {
+        for k in ["models", "calib", "stats", "fleet", "profiles"] {
             s.data.insert(k.into(), Value::Object(Map::new()));
         }
         if let Some(dir) = path.parent() {
@@ -39,7 +39,7 @@ impl Settings {
         if path.exists() {
             match std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
                 Some(Value::Object(loaded)) => {
-                    for k in ["global", "models", "calib", "stats", "fleet"] {
+                    for k in ["global", "models", "calib", "stats", "fleet", "profiles"] {
                         let src = obj(loaded.get(k));
                         let dst = s.data.get_mut(k).unwrap().as_object_mut().unwrap();
                         for (kk, vv) in src {
@@ -110,6 +110,38 @@ impl Settings {
 
     pub fn set_model(&mut self, dev: &str, rel: &str, values: Opts) {
         self.sect_mut("models").insert(Self::model_key(dev, rel), Value::Object(values));
+        self.save();
+    }
+
+    /// Named option sets saved beside a (GPU, model)'s current options, sorted by name.
+    pub fn profile_names(&self, dev: &str, rel: &str) -> Vec<String> {
+        let mut v: Vec<String> = obj(self.sect("profiles").get(&Self::model_key(dev, rel))).keys().cloned().collect();
+        v.sort_by_key(|a| a.to_lowercase());
+        v
+    }
+    pub fn get_profile(&self, dev: &str, rel: &str, name: &str) -> Option<Opts> {
+        self.sect("profiles").get(&Self::model_key(dev, rel))?.get(name)?.as_object().cloned()
+    }
+    pub fn set_profile(&mut self, dev: &str, rel: &str, name: &str, values: Opts) {
+        let e = self.sect_mut("profiles").entry(Self::model_key(dev, rel)).or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(o) = e {
+            o.insert(name.into(), Value::Object(values));
+        }
+        self.save();
+    }
+    pub fn del_profile(&mut self, dev: &str, rel: &str, name: &str) {
+        let k = Self::model_key(dev, rel);
+        let profiles = self.sect_mut("profiles");
+        let empty = match profiles.get_mut(&k) {
+            Some(Value::Object(o)) => {
+                o.remove(name);
+                o.is_empty()
+            }
+            _ => false,
+        };
+        if empty {
+            profiles.remove(&k);
+        }
         self.save();
     }
 

@@ -30,8 +30,28 @@ QQC2.SpinBox {
         const n = Number(String(text).trim())
         return isNaN(n) ? spin.value : Math.round(n * scale)
     }
-    validator: RegularExpressionValidator { regularExpression: /-?[0-9]*[.]?[0-9]*/ }
+    // The KDE desktop style commits a keystroke only when the text is acceptable to the validator,
+    // and a committed value is clamped to from..to, which rewrites the text under the cursor
+    // (typing "65536" into a box starting at 512: "6" → "512" → "5125" …). With the box's range
+    // in the validator, a number still below `from` is only Intermediate: nothing is committed
+    // until it is in range, and leaving the box (or any pane action) commits what was typed.
+    // A decimal box would rewrite "0.8" as "0.80" with the cursor past the end, so it commits
+    // only once every decimal is typed (and otherwise on leaving the box).
+    IntValidator { id: intRange; locale: "C"; bottom: Math.min(spin.from, spin.to); top: Math.max(spin.from, spin.to) }
+    RegularExpressionValidator { id: decFull; regularExpression: new RegExp("^-?[0-9]+[.][0-9]{" + spin.decimals + "}$") }
+    validator: scale === 1 ? intRange : decFull
     onValueModified: pane.setVar(key, scale === 1 ? String(value) : (value / scale).toFixed(decimals))
+
+    // a number typed but not yet committed (below `from`, or committed by no keystroke) counts now
+    function commitTyped() {
+        const t = String(spin.contentItem.text).trim()
+        if (t === "" || t === spin.textFromValue(spin.value, spin.locale)) return
+        const v = spin.valueFromText(t, spin.locale)
+        if (isNaN(v)) return
+        const c = Math.max(spin.from, Math.min(spin.to, v))
+        spin.pane.setVar(spin.key, spin.scale === 1 ? String(c) : (c / spin.scale).toFixed(spin.decimals))
+        spin.value = c
+    }
 
     // Typing into the box breaks contentItem.text's binding, so after an edit the box would keep
     // showing the typed number even when the backend changes the value (switching models restores
@@ -57,11 +77,14 @@ QQC2.SpinBox {
         if (spin.contentItem.activeFocus && clampedTyped() === backendValue) return
         showBackend()
     }
-    // leaving the box: show the value that counts (a typed "2" in Context became 512)
+    // leaving the box: commit what was typed, then show the value that counts (a typed "2" in
+    // Context becomes 512)
     Connections {
         target: spin.contentItem
         function onActiveFocusChanged() {
-            if (!spin.contentItem.activeFocus) spin.showBackend()
+            if (spin.contentItem.activeFocus) return
+            spin.commitTyped()
+            spin.showBackend()
         }
     }
 
@@ -69,13 +92,7 @@ QQC2.SpinBox {
     Connections {
         target: spin.pane
         function onFlushEdits() {
-            const t = String(spin.contentItem.text).trim()
-            if (t === "" || t === spin.textFromValue(spin.value, spin.locale)) return
-            const v = spin.valueFromText(t, spin.locale)
-            if (isNaN(v)) return
-            const c = Math.max(spin.from, Math.min(spin.to, v))
-            spin.pane.setVar(spin.key, spin.scale === 1 ? String(c) : (c / spin.scale).toFixed(spin.decimals))
-            spin.value = c
+            spin.commitTyped()
             spin.showBackend()   // keep following the backend (Fit, …)
         }
     }

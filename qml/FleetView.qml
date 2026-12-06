@@ -246,6 +246,8 @@ QQC2.Pane {
                         ServerText { key: "port"; number: true; tip: fv.h("fleet_port"); validator: IntValidator { bottom: 1; top: 65535 } }
                         QQC2.Label { text: "Host memory MiB" }
                         ServerText { key: "host_mib"; number: true; placeholderText: "0 = 75% of RAM"; tip: fv.h("fleet_host_mib"); validator: IntValidator { bottom: 0 } }
+                        QQC2.Label { text: "Card 0 headroom MiB" }
+                        ServerText { key: "card_headroom_mib"; number: true; placeholderText: "0 = models' own"; tip: fv.h("fleet_card_headroom"); validator: IntValidator { bottom: 0 } }
                         QQC2.Label { text: "Disk tier" }
                         ServerText { key: "disk_tier"; placeholderText: "(none)"; tip: fv.h("fleet_disk_tier") }
                         QQC2.Label { text: "Load timeout" }

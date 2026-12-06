@@ -130,9 +130,28 @@ impl App {
     fn fleet_pins(&self) -> Map<String, Value> {
         obj_of(self.settings.fleet().get("pins"))
     }
+    /// How much less of each card a model with headroom `own` gets in the fleet of the enabled
+    /// pins than alone, MiB (fleet_reserve_mib). Card 0's reserve counts too: the fleet may place
+    /// the model there.
+    pub fn fleet_reserve(&self, own: i64) -> i64 {
+        let mut heads = self.fleet_heads();
+        heads.push(gi(&self.fleet_server(), "card_headroom_mib", 0));
+        fleet_reserve_mib(own, &heads)
+    }
+    /// The headroom of each enabled pin that states one (pin_headroom_mib).
+    fn fleet_heads(&self) -> Vec<i64> {
+        self.fleet_pins()
+            .values()
+            .filter(|pin| pin.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+            .filter_map(|pin| {
+                let flags: Vec<String> = pin.get("flags")?.as_array()?.iter().filter_map(|a| a.as_str().map(String::from)).collect();
+                pin_headroom_mib(&flags)
+            })
+            .collect()
+    }
     fn fleet_server(&self) -> Map<String, Value> {
         let mut s = obj_of(self.settings.fleet().get("server"));
-        for (k, v) in [("port", json!(8080)), ("host_mib", json!(0)), ("disk_tier", json!("")), ("load_timeout", json!("")), ("warm_up", json!(false))] {
+        for (k, v) in [("port", json!(8080)), ("host_mib", json!(0)), ("card_headroom_mib", json!(768)), ("disk_tier", json!("")), ("load_timeout", json!("")), ("warm_up", json!(false))] {
             s.entry(k).or_insert(v);
         }
         s
@@ -201,10 +220,13 @@ impl App {
         };
         let flags = pin_flags(&cmd);
         let path = self.model_path(p).map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-        // without a name: the existing pin of this model on these card(s), even if it was renamed
-        let default_name = pin_name_for(&path);
-        let name = name_override
-            .unwrap_or_else(|| pin_target_name(&self.fleet_pins(), &self.dev_key(p), &self.panes[p].model_var, &default_name));
+        // each saved profile of a model is a pin of its own: without a name, the existing pin of
+        // this model, card(s) and profile, even if it was renamed
+        let profile = self.current_profile(p);
+        let default_name = pin_default_name(&path, profile.as_deref());
+        let name = name_override.unwrap_or_else(|| {
+            pin_target_name(&self.fleet_pins(), &self.dev_key(p), &self.panes[p].model_var, profile.as_deref(), &default_name)
+        });
         // Radiance's own parser, now: a flag it refuses is refused at pin time with its message
         let (env, _) = self.fleet_env();
         let mut line = vec![cmd[0].clone()];
@@ -247,6 +269,7 @@ impl App {
             "src": {
                 "dev_key": self.dev_key(p),
                 "model": self.panes[p].model_var,
+                "profile": profile,
                 "side": self.panes[p].side,
                 "tp": tp,
                 "opts": opts.clone(),
@@ -258,7 +281,11 @@ impl App {
         });
         // tell up front what the pin means
         let mut t = format!(
-            "{name}: {} at {} tokens of context, {} cache.\n\n",
+            "{name}{}: {} at {} tokens of context, {} cache.\n\n",
+            match &profile {
+                Some(pr) => format!(" (profile \"{pr}\")"),
+                None => String::new(),
+            },
             if tp > 1 { format!("tensor parallel over {tp} cards (tp {tp}): it takes both cards whenever it is loaded") } else { "one card (tp 1): Radiance picks which card when it loads".into() },
             fmt_thousands(ctx as i64),
             gs(&opts, "r_kv", "i8")
@@ -338,6 +365,22 @@ impl App {
             pin.pointer("/src/model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         );
         let found = (0..2).find(|&p| self.panes[p].is_rad() && self.panes[p].model_var == model && self.dev_key(p) == dev_key);
+        // a profile's pin is re-pinned from that profile, not whatever the pane shows now
+        let profile = pin.pointer("/src/profile").and_then(|v| v.as_str()).map(String::from);
+        if let (Some(p), Some(pr)) = (found, &profile) {
+            if self.current_profile(p).as_deref() != Some(pr.as_str()) {
+                let gone = self.settings.get_profile(&dev_key, &model, pr).is_none();
+                self.msg(
+                    "info",
+                    &if gone {
+                        format!("{name} was pinned from the profile \"{pr}\", which no longer exists. Save the options you want under that name (or pin again from the pane), then re-pin.")
+                    } else {
+                        format!("{name} was pinned from the profile \"{pr}\". Load that profile on the {} pane, then re-pin.\n\n(Switch Fleet mode off to see the panes.)", self.panes[p].side)
+                    },
+                );
+                return;
+            }
+        }
         let Some(p) = found else {
             let dual = dev_key.contains("DUAL:");
             self.msg(
@@ -352,7 +395,8 @@ impl App {
         self.fleet_pin_from_pane(p, Some(name.to_string()));
     }
 
-    /// The pane's saved options for the pin's model and card(s) differ from the pinned ones.
+    /// The saved options the pin came from differ from the pinned ones: its profile's, or for a
+    /// pin made from no profile, the pane's saved options for the pin's model and card(s).
     fn fleet_pin_differs(&self, pin: &Value) -> bool {
         let (Some(dev), Some(model), Some(opts)) = (
             pin.pointer("/src/dev_key").and_then(|v| v.as_str()),
@@ -361,7 +405,11 @@ impl App {
         ) else {
             return false;
         };
-        let Some(saved) = self.settings.data.get("models").and_then(|m| m.get(&Settings::model_key(dev, model))).and_then(|v| v.as_object()) else {
+        let saved = match pin.pointer("/src/profile").and_then(|v| v.as_str()) {
+            Some(pr) => self.settings.get_profile(dev, model, pr),
+            None => self.settings.data.get("models").and_then(|m| m.get(&Settings::model_key(dev, model))).and_then(|v| v.as_object()).cloned(),
+        };
+        let Some(saved) = saved else {
             return false;
         };
         opts.iter().any(|(k, v)| saved.get(k).map(|s| py_str(s) != py_str(v)).unwrap_or(false))
@@ -433,7 +481,7 @@ impl App {
         Ok(fleet_yaml(&self.fleet_server(), &host, key_env, &models, &self.fleet_groups()))
     }
 
-    fn fleet_checks(&self) -> (Vec<String>, Vec<String>) {
+    fn fleet_checks(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
         let checks: Vec<PinCheck> = self
             .fleet_enabled()
             .into_iter()
@@ -470,13 +518,15 @@ impl App {
             n if n > 0 => n,
             _ => ram_mib() * 3 / 4,
         };
-        check_pins(&checks, self.devices.len().max(1), card, budget)
+        let (err, mut warn, notes) = check_pins(&checks, self.devices.len().max(1), card, budget);
+        warn.extend(card_headroom_note(gi(&self.fleet_server(), "card_headroom_mib", 0), &self.fleet_heads()));
+        (err, warn, notes)
     }
 
     // ============================================================= actions ==
     /// Check: the pre-Load checks, then `radiance --config F --check` (parses only: no GPU).
     fn fleet_check(&mut self) {
-        let (err, warn) = self.fleet_checks();
+        let (err, warn, notes) = self.fleet_checks();
         let yaml = match self.fleet_build() {
             Ok(y) => y,
             Err(e) => {
@@ -511,6 +561,9 @@ impl App {
                 if !warn.is_empty() {
                     t += &format!("\nWarnings:\n• {}\n", warn.join("\n• "));
                 }
+                if !notes.is_empty() {
+                    t += &format!("\nNotes:\n• {}\n", notes.join("\n• "));
+                }
                 app.report("Fleet check", &t, None);
             }));
         });
@@ -531,7 +584,7 @@ impl App {
             self.msg("error", &format!("The fleet uses both cards, and the {} pane still runs a server. Stop it first.", running.join(" and ")));
             return;
         }
-        let (err, warn) = self.fleet_checks();
+        let (err, warn, _) = self.fleet_checks();
         if !err.is_empty() {
             self.msg("error", &format!("The fleet can't start:\n\n• {}", err.join("\n• ")));
             return;
@@ -631,7 +684,7 @@ impl App {
             self.set_top_status("Fleet: nothing to apply");
             return;
         }
-        let (err, _) = self.fleet_checks();
+        let (err, _, _) = self.fleet_checks();
         if !err.is_empty() {
             self.msg("error", &format!("Not applied:\n\n• {}", err.join("\n• ")));
             return;

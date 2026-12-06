@@ -1,5 +1,10 @@
 # LLM Duo (Rust + Qt 6 / Kirigami)
 
+> **Platform:** LLM Duo is tested only on AMD hardware (Radeon GPUs with ROCm/HIP). Use on other
+> platforms (NVIDIA, Intel, Apple) is untested.
+>
+> **Recommended inference engine:** [Radiance](https://codeberg.org/StillDeadcode/radiance).
+
 Run one **llama-server**, **KoboldCpp**, **vLLM** or **Radiance** server per GPU from a two-pane
 KDE Plasma GUI.
 
@@ -231,8 +236,8 @@ arrive. A parked model comes back in a few seconds instead of a cold load.
 2. Tick **Fleet mode** in the toolbar, with both panes stopped: the fleet uses both cards
    (`cards: all`). Each pin has the fleet's per-model keys: aliases (`default` takes requests that
    name no model), priority, keep in VRAM (`pin`), idle TTL, park to RAM / restore, and KV / expert
-   flex limits. Below them are the fleet settings (port, host memory, disk tier, load timeout,
-   warm-up) and `together` / `exclusive` groups. Warm-up is off by default: Radiance's warm-up
+   flex limits. Below them are the fleet settings (port, host memory, card 0 headroom, disk tier,
+   load timeout, warm-up) and `together` / `exclusive` groups. Warm-up is off by default: Radiance's warm-up
    loads models nobody asked for, an idle TTL never parks a model that hasn't served a request,
    and a model needing room may evict one you are using instead.
 3. **Check** builds the file and runs `radiance --config FILE --check`, which only parses and
@@ -270,6 +275,66 @@ cargo test     # needs the Qt dev packages too, since the crate links Qt
 ```
 
 ## Changelog
+
+### 1.1.3
+
+Added:
+
+- **Saved profiles.** Each pane's load options were saved only as one current set per model, GPU
+  (or GPU pair) and backend. The new *Profile* row under Model keeps named sets beside it: *Save
+  as…* stores the options on screen under a name, *Load* makes a profile the current options
+  (asking first when the options on screen are in no profile, as loading would lose them), and
+  the delete button removes one. Profiles are kept in the `profiles` section of the settings
+  file, separately for single-GPU and dual-GPU setups.
+- **A pin per profile.** When a pane's options match a saved profile, *Pin to fleet* names the pin
+  after the model and the profile (`dark-scarlett-27b-iq8r-dflash-long`) and records the profile,
+  so each profile of a model is its own pin instead of replacing the other. Re-pin asks for that
+  profile to be loaded on the pane, and the Fleet view's "options changed" mark compares a pin
+  with its profile. Pins made from no profile work as before.
+- **Card 0 headroom** in Fleet settings (`memory.card-headroom-mib`, Radiance 2.2+, default 768):
+  VRAM the fleet keeps free on the card that drives the desktop. Fit counts it, and Check and Load
+  warn when it is below a pinned model's own Headroom. 0 leaves it out of the fleet file.
+
+Fixed:
+
+- **Fit's context could not load in a fleet.** Fit sized Context for the model alone on the card,
+  but a Radiance fleet keeps 8 queues of 41 MiB open on every card and the largest Headroom of
+  any of its models, so a pin set by Fit (Gemma 4 31B: 688 tokens to spare) was refused with
+  "the fleet has no room for it". Fit now runs a second plan check with that much less of the
+  card and sets Context from it; the status line and the estimate show both figures, and the
+  estimate marks a Context too long for a fleet.
+- **Fit ignored RoPE scaling and said nothing.** Fit capped Context at the model's training
+  length even with Advanced → RoPE scaling set to `yarn:FACTOR`, reused the recorded plan, set the
+  same Context again and only repeated the status line, so pressing it looked like nothing
+  happened. Fit now goes up to what YaRN reaches (FACTOR × the trained length, as Radiance
+  computes it), refuses an invalid RoPE scaling value with a message, and when Context stays the
+  same it says so and what limits it (training length, YaRN reach, KV pool, or the largest
+  Context that fit).
+- **Fit trusted a plan past the Context it was measured at.** A recorded plan's KV pool holds
+  only up to the Context it was measured at: Radiance sizes buffers by the context (the rope
+  table has a row per position), so a longer Context leaves less of the card for the KV cache.
+  Fit now runs a new plan check when it would go past a recorded plan's Context, records the
+  ceiling it searched from, and never sets a Context above the largest that fit.
+- **RoPE scaling takes the factor.** Advanced → RoPE scaling now holds just the YaRN factor
+  (`2.5`, or `FACTOR:ORIG`); LLM Duo passes `--rope-scaling yarn:2.5`. Values saved as
+  `yarn:2.5` still work. Fit and the estimate also read `--rope-scaling` from Extra args.
+- **RoPE scaling on Gemma 4 / Gemma 3 / Spark is flagged up front.** Their Radiance plugins refuse
+  to start with any YaRN override; the estimate now says so in red as soon as it is set.
+- **Copy log / Save log left out LLM Duo's own lines.** Fit's plan checks (their command, YAML
+  and Radiance output) and LLM Duo's notes showed in the pane's log but were never kept, so Copy
+  log copied only the server's output. They are now kept with it.
+- **Fit reported several figures instead of the one that matters.** Fit's log, message, status
+  line and the estimate showed the KV cache the card holds beside the Context it set, which read
+  as two different maxima. They now give one figure, the max Context with the current settings
+  (GPU memory and RoPE scaling both counted), and say which of the two sets it. The Fleet mode
+  figure is named only when it is lower than a normal Load's.
+- **Fit's failure message was the whole log.** When the cause is recognised, Fit now shows only
+  the cause and leaves Radiance's output in the log.
+- **Fit looked finished after its first check.** Check 1's log line ("max Context … - plan check
+  stopped") read like the result, so pressing Fit again during check 2 cancelled it and Context
+  never changed, with nothing in the log to say so. Check 1's line now says check 2 runs next
+  and Context is set after it, and a cancel is logged and shown in a message naming the check
+  it stopped and the Context left in place.
 
 ### 1.1.2
 

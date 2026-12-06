@@ -17,7 +17,7 @@ use super::util::*;
 
 /// 2.0 dropped fp8 (GLM-5.3-Flash only) and the packed fp8_v4 / k6_v4 caches; i8 is the 8-bit cache.
 pub const RAD_KV_TYPES: [&str; 2] = ["bf16", "i8"];
-pub const RAD_SPEC: [&str; 9] = ["auto", "0", "1", "2", "3", "4", "5", "6", "8"];
+pub const RAD_SPEC: [&str; 10] = ["auto", "0", "1", "2", "3", "4", "5", "6", "7", "8"];
 pub const RAD_DRAFT_WINDOW: [&str; 2] = ["fixed", "adaptive"];
 pub const RAD_VISION: [&str; 3] = ["(default)", "vram", "ram"];
 pub const RAD_EMBED: [&str; 3] = ["(default)", "ram", "vram"];
@@ -34,6 +34,83 @@ pub const RAD_PREFETCH: [&str; 2] = ["on", "off"];
 pub const RAD_ATTN_SPLIT: [&str; 2] = ["heads", "rows"];
 /// `--p2p`: how the collectives reach the other cards.
 pub const RAD_P2P: [&str; 3] = ["auto", "on", "off"];
+/// `--prefill-span-first`, `--draft-coupling`, `--draft-depth-load`, `--draft-suffix`.
+pub const RAD_OFF_ON: [&str; 2] = ["off", "on"];
+/// `--prefill-span-pass`: the routed block's pass of a spanned step.
+pub const RAD_SPAN_PASS: [&str; 2] = ["piece", "step"];
+/// `--prefix-resume`: where a prefix hit resumes.
+pub const RAD_PREFIX_RESUME: [&str; 2] = ["exact", "nearest"];
+/// `--draft-verify`: how a coupled draft chain is verified.
+pub const RAD_DRAFT_VERIFY: [&str; 3] = ["token", "block", "traversal"];
+/// `--draft-depth`: a fixed chain, or one that stops within the step.
+pub const RAD_DRAFT_DEPTH: [&str; 2] = ["fixed", "adaptive"];
+
+/// The Prefill & drafting choices: option key, flag, Radiance's default (never passed).
+pub const RAD_CHOICE_OPTS: [(&str, &str, &str); 8] = [
+    ("r_span_pass", "--prefill-span-pass", "piece"),
+    ("r_span_first", "--prefill-span-first", "off"),
+    ("r_prefix_resume", "--prefix-resume", "exact"),
+    ("r_draft_coupling", "--draft-coupling", "off"),
+    ("r_draft_verify", "--draft-verify", "token"),
+    ("r_draft_depth", "--draft-depth", "fixed"),
+    ("r_depth_load", "--draft-depth-load", "off"),
+    ("r_draft_suffix", "--draft-suffix", "off"),
+];
+
+/// The values a Prefill & drafting choice takes.
+pub fn rad_choice_values(k: &str) -> &'static [&'static str] {
+    match k {
+        "r_span_pass" => &RAD_SPAN_PASS,
+        "r_prefix_resume" => &RAD_PREFIX_RESUME,
+        "r_draft_verify" => &RAD_DRAFT_VERIFY,
+        "r_draft_depth" => &RAD_DRAFT_DEPTH,
+        _ => &RAD_OFF_ON,
+    }
+}
+
+/// Combinations of the Prefill & drafting options that Radiance 2.2 refuses at startup
+/// (core/config.cpp's checks after parsing). Only values other than the default are passed, so an
+/// explicit `--draft-coupling off` never is.
+pub fn rad_combo_problems(s: &Opts) -> Vec<String> {
+    let g = |k: &str, d: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+    let span = s.get("r_prefill_span").and_then(|v| v.as_i64()).unwrap_or(1);
+    let depth_adaptive = g("r_draft_depth", "fixed") == "adaptive";
+    let verify = g("r_draft_verify", "token");
+    let mut out = vec![];
+    if span <= 1 && g("r_span_pass", "piece") == "step" {
+        out.push("Span pass step needs Prefill span above 1".to_string());
+    }
+    let min = g("r_span_min", "");
+    if span <= 1 && !min.trim().is_empty() && min.trim() != "auto" {
+        out.push("Span min prompt needs Prefill span above 1".to_string());
+    }
+    if depth_adaptive && g("r_draft_window", "fixed") == "adaptive" {
+        out.push("Draft depth adaptive and Draft window adaptive both choose the chain's depth: set one of them back to fixed".to_string());
+    }
+    if depth_adaptive && verify == "block" {
+        out.push("Draft depth adaptive is verified by token or traversal, not block".to_string());
+    }
+    if g("r_depth_load", "off") == "on" && !depth_adaptive {
+        out.push("Depth load on needs Draft depth adaptive".to_string());
+    }
+    // block and adaptive depth switch the coupling on themselves; traversal does not
+    if verify == "traversal" && g("r_draft_coupling", "off") != "on" && !depth_adaptive {
+        out.push("Draft verify traversal needs Draft coupling on".to_string());
+    }
+    // refused at load instead (engine_bringup.cpp, --draft-suffix on), but just as fatal
+    if g("r_draft_suffix", "off") == "on" {
+        if g("r_spec", "auto") == "0" {
+            out.push("Draft suffix needs speculation (Spec tokens is 0)".to_string());
+        }
+        if g("r_draft_window", "fixed") == "adaptive" {
+            out.push("Draft suffix needs Draft window fixed".to_string());
+        }
+        if verify == "block" {
+            out.push("Draft suffix does not work with Draft verify block (use token or traversal)".to_string());
+        }
+    }
+    out
+}
 
 /// How a free-text option's value is checked before Load (blank always means "not set").
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +121,8 @@ pub enum Check {
     Rope,
     /// N in 0..=64, `auto` or `auto:SHARE` with 0 < SHARE <= 4
     Interleave,
+    /// `auto`, `off` or a whole number of tokens from 1
+    BusyChunk,
 }
 
 const fn num(min: f64, max: f64, open_min: bool, int: bool) -> Check {
@@ -61,10 +140,17 @@ pub struct RadTextOpt {
 const INF: f64 = f64::INFINITY;
 
 /// The free-text options: the Advanced ones, then the sampling defaults (radiance --help).
-pub const RAD_TEXT_OPTS: [RadTextOpt; 19] = [
+pub const RAD_TEXT_OPTS: [RadTextOpt; 21] = [
     RadTextOpt { key: "r_rope", flag: "--rope-scaling", label: "RoPE scaling", check: Check::Rope },
     RadTextOpt { key: "r_prefill_interleave", flag: "--prefill-interleave", label: "Prefill interleave", check: Check::Interleave },
     RadTextOpt { key: "r_prefix_ttl", flag: "--prefix-cache-ttl", label: "Prefix cache TTL", check: num(0.0, INF, false, true) },
+    RadTextOpt {
+        key: "r_span_min",
+        flag: "--prefill-span-min",
+        label: "Span min prompt",
+        check: Check::Num { min: 0.0, max: INF, open_min: false, int: true, auto: true },
+    },
+    RadTextOpt { key: "r_busy_chunk", flag: "--busy-prefill-chunk", label: "Busy prefill chunk", check: Check::BusyChunk },
     RadTextOpt { key: "r_temp", flag: "--temp", label: "Temperature", check: num(0.0, INF, false, false) },
     RadTextOpt { key: "r_top_k", flag: "--top-k", label: "Top-k", check: num(0.0, INF, false, true) },
     RadTextOpt { key: "r_top_p", flag: "--top-p", label: "Top-p", check: num(0.0, 1.0, true, false) },
@@ -130,22 +216,30 @@ pub fn text_opt_problem(o: &RadTextOpt, v: &str) -> Option<String> {
                 _ => bad("must be 0 to 64, auto or auto:SHARE"),
             }
         }
+        Check::BusyChunk => {
+            if v == "auto" || v == "off" {
+                return None;
+            }
+            match v.parse::<i64>() {
+                Ok(n) if n >= 1 => None,
+                _ => bad("must be auto, off or a number of tokens from 1"),
+            }
+        }
     }
 }
 
-/// `--rope-scaling`: Ok(None) for `none`, Ok(Some((factor, orig))) for `yarn:FACTOR[:ORIG]`.
+/// RoPE scaling: Ok(None) for `none`, Ok(Some((factor, orig))) for `FACTOR[:ORIG]`. The field
+/// holds the factor; `yarn:` (Radiance's own spelling, as in Extra args) is accepted too.
 pub fn rope_spec(v: &str) -> Result<Option<(f64, Option<i64>)>, String> {
     let v = v.trim();
     if v.is_empty() || v == "none" {
         return Ok(None);
     }
-    let Some(rest) = v.strip_prefix("yarn:") else {
-        return Err("must be yarn:FACTOR[:ORIG] or none".into());
-    };
+    let rest = v.strip_prefix("yarn:").unwrap_or(v);
     let mut it = rest.splitn(2, ':');
     let f = it.next().unwrap_or("").parse::<f64>().ok().filter(|f| f.is_finite() && *f > 1.0);
     let Some(f) = f else {
-        return Err("needs a FACTOR above 1 (yarn:2)".into());
+        return Err("must be a YaRN FACTOR above 1 (e.g. 2.5), FACTOR:ORIG, or none".into());
     };
     match it.next() {
         None => Ok(Some((f, None))),
@@ -154,6 +248,12 @@ pub fn rope_spec(v: &str) -> Result<Option<(f64, Option<i64>)>, String> {
             _ => Err("needs ORIG as a positive whole number (the trained length)".into()),
         },
     }
+}
+
+/// The RoPE scaling field as `--rope-scaling` takes it: `yarn:` before the factor.
+pub fn rope_flag(v: &str) -> String {
+    let v = v.trim();
+    if v == "none" || v.starts_with("yarn:") { v.to_string() } else { format!("yarn:{v}") }
 }
 
 /// The history window's label for an option this module adds.
@@ -169,6 +269,14 @@ pub fn rad_opt_label(k: &str) -> Option<&'static str> {
         "r_disk_tier" => "Weights disk tier",
         "r_tp_attn_split" => "Attention split",
         "r_p2p" => "Peer access",
+        "r_span_pass" => "Span pass",
+        "r_span_first" => "Span first",
+        "r_prefix_resume" => "Prefix resume",
+        "r_draft_coupling" => "Draft coupling",
+        "r_draft_verify" => "Draft verify",
+        "r_draft_depth" => "Draft depth",
+        "r_depth_load" => "Depth load",
+        "r_draft_suffix" => "Draft suffix",
         _ => return None,
     })
 }
@@ -1096,7 +1204,8 @@ pub fn rad_failure_hint(lines: &[String]) -> String {
     if m(r"--api-key-env: \S+ is unset or empty") {
         return "The variable named by --api-key-env is unset or empty.\nSet it in Settings (Radiance environment) or put the key in Settings instead.".into();
     }
-    if m(r"resolve only to a reference implementation|libref") {
+    // not a bare "libref": 2.2's startup report lists it under --kernels on every start
+    if m(r"resolve only to a reference implementation") {
         return "Some ops have no kernel for this card (only the reference implementation).\nCheck Radiance home in Settings (it must hold kernels/, architectures/ and quantizers/), or rebuild Radiance for this GPU.".into();
     }
     if m(r"DID NOT FIT|did not fit the KV pool") {
@@ -1140,6 +1249,23 @@ pub fn rad_failure_hint(lines: &[String]) -> String {
     }
     if m(r"(?i)takes its settings from a YAML file") {
         return "This Radiance (2.0+) only reads a YAML configuration, and LLM Duo could not hand it one.\nCheck that rad-yaml is next to the radiance binary.".into();
+    }
+    // a queue dump whose stuck packets are the cross-card all-reduce: the cards wait on each other
+    if m(r"no queue advance") {
+        let stuck = Regex::new(r"device (\d+) queue \S+: [^\n]*-> kernel _Z\d+(\w*?_ar_\w*?)_kernel").unwrap();
+        let mut by_card: Vec<(String, String)> = vec![];
+        for c in stuck.captures_iter(&text) {
+            by_card.retain(|(d, _)| d != &c[1]);
+            by_card.push((c[1].to_string(), c[2].to_string()));
+        }
+        if !by_card.is_empty() {
+            by_card.sort();
+            let on: Vec<String> = by_card.iter().map(|(d, k)| format!("card {d} in {k}")).collect();
+            return format!(
+                "The cards stopped inside Radiance's tensor-parallel all-reduce ({}), each waiting for the other: a hang in Radiance's cross-card exchange, not a GPU reset.\nLoad again to bring it back, and report it upstream with the queue dump from the log.",
+                on.join(", ")
+            );
+        }
     }
     if m(r"(?i)no queue advance|GPU Hang|MODE1 reset") {
         return "The GPU stopped running Radiance's queue and was reset.\nUsually compute wave save/restore is off: cat /sys/module/amdgpu/parameters/cwsr_enable must print 1. A GPU voltage offset is the other known cause.".into();
@@ -1698,12 +1824,63 @@ mod tests {
         assert!(text_opt_problem(o("r_prefill_interleave"), "65").is_some());
         assert!(text_opt_problem(o("r_rope"), "yarn:2").is_none());
         assert!(text_opt_problem(o("r_rope"), "yarn:1").is_some());
+        // the field holds the factor; the command gets Radiance's yarn: spelling
+        assert!(text_opt_problem(o("r_rope"), "2.5").is_none());
+        assert!(text_opt_problem(o("r_rope"), "1").is_some());
+        assert_eq!(rope_spec("2.5"), Ok(Some((2.5, None))));
+        assert_eq!(rope_spec("4:32768"), Ok(Some((4.0, Some(32768)))));
+        assert_eq!(rope_flag("2.5"), "yarn:2.5");
+        assert_eq!(rope_flag(" 4:32768 "), "yarn:4:32768");
+        assert_eq!(rope_flag("yarn:2"), "yarn:2");
+        assert_eq!(rope_flag("none"), "none");
         assert_eq!(rope_spec("yarn:2:131072"), Ok(Some((2.0, Some(131072)))));
         assert_eq!(rope_spec("none"), Ok(None));
         assert!(rope_spec("linear:2").is_err());
         for o in RAD_TEXT_OPTS.iter() {
             assert_eq!(rad_opt_label(o.key), Some(o.label));
         }
+        assert!(text_opt_problem(o("r_busy_chunk"), "auto").is_none());
+        assert!(text_opt_problem(o("r_busy_chunk"), "off").is_none());
+        assert!(text_opt_problem(o("r_busy_chunk"), "1088").is_none());
+        assert!(text_opt_problem(o("r_busy_chunk"), "0").is_some(), "0 is off, spelled off");
+        assert!(text_opt_problem(o("r_span_min"), "auto").is_none());
+        assert!(text_opt_problem(o("r_span_min"), "0").is_none());
+        assert!(text_opt_problem(o("r_span_min"), "-1").is_some());
+    }
+
+    #[test]
+    fn prefill_draft_choices() {
+        for &(k, _, d) in RAD_CHOICE_OPTS.iter() {
+            assert!(rad_choice_values(k).contains(&d), "{k}: default {d} is a choice");
+            assert!(rad_opt_label(k).is_some(), "{k} has a history label");
+        }
+        let opts = |pairs: &[(&str, Value)]| -> Opts { pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() };
+        // the screenshot's fleet setup: span 4 step, traversal + coupling, adaptive depth + load, suffix
+        let ok = opts(&[
+            ("r_prefill_span", 4.into()),
+            ("r_span_pass", "step".into()),
+            ("r_span_min", "0".into()),
+            ("r_draft_coupling", "on".into()),
+            ("r_draft_verify", "traversal".into()),
+            ("r_draft_depth", "adaptive".into()),
+            ("r_depth_load", "on".into()),
+            ("r_draft_suffix", "on".into()),
+        ]);
+        assert!(rad_combo_problems(&ok).is_empty(), "{:?}", rad_combo_problems(&ok));
+        assert!(rad_combo_problems(&Opts::new()).is_empty(), "defaults are fine");
+        let n = |pairs: &[(&str, Value)]| rad_combo_problems(&opts(pairs)).len();
+        assert_eq!(n(&[("r_span_pass", "step".into())]), 1, "step needs a span");
+        assert_eq!(n(&[("r_span_min", "0".into())]), 1, "a set min needs a span");
+        assert_eq!(n(&[("r_span_min", "auto".into())]), 0, "auto is the default");
+        assert_eq!(n(&[("r_draft_depth", "adaptive".into()), ("r_draft_window", "adaptive".into())]), 1);
+        assert_eq!(n(&[("r_draft_depth", "adaptive".into()), ("r_draft_verify", "block".into())]), 1);
+        assert_eq!(n(&[("r_depth_load", "on".into())]), 1, "load needs adaptive depth");
+        assert_eq!(n(&[("r_draft_verify", "traversal".into())]), 1, "traversal needs coupling");
+        assert_eq!(n(&[("r_draft_verify", "traversal".into()), ("r_draft_depth", "adaptive".into())]), 0, "adaptive couples");
+        assert_eq!(n(&[("r_draft_verify", "block".into())]), 0, "block couples itself");
+        assert_eq!(n(&[("r_draft_suffix", "on".into()), ("r_draft_verify", "block".into())]), 1);
+        assert_eq!(n(&[("r_draft_suffix", "on".into()), ("r_draft_window", "adaptive".into())]), 1);
+        assert_eq!(n(&[("r_draft_suffix", "on".into()), ("r_spec", "0".into())]), 1);
     }
 
     #[test]
@@ -1797,6 +1974,18 @@ mod tests {
         ];
         assert!(rad_failure_hint(&block).contains("7 draft tokens"));
         assert_eq!(rad_failure_hint(&block[1..]), "", "nothing but pointers: no reason to show");
+        // from a live 2.2.0 fleet: TP=2 Flash-Next stuck in the all-reduce on a 143K prompt
+        let hang = vec![
+            "I[q]   --kernels                          libavx@0.1.0,libr4d@0.5.0,spechub@0.1.0,libref@0.1.0  [auto]".to_string(),
+            "E[q] device: a synchronisation has seen no queue advance for 5 s; the queues:".to_string(),
+            "E[q]   device 0 queue 0x77a45681c000: written 383183, read 383183 -> idle".to_string(),
+            "E[q]   device 0 queue 0x77a456804000: written 22339391, read 22339335 -> kernel _Z22r4d_ar_hc_write_kernelI8r4dchainEvP15HIP_vector_typeIiLj4EES3_PKS2_PjS6_S6_PKtPtiiilliiijPxS6_l".to_string(),
+            "E[q]   device 1 queue 0x77a455530000: written 22147841, read 22147799 -> kernel _Z29r4d_ar_gather_hc_write_kernelILb0E8r4dchainEvP15HIP_vector_typeIiLj4EES3_PKS2_PjS6_S6_PKtPtiiilliiij11R4dArGatherPKiPxS6_l".to_string(),
+            "radiance: fatal: the device has advanced nothing for 60 s (the queue dumps above name the packets it is stuck on); exiting so a restart can bring the server back".to_string(),
+        ];
+        let h = rad_failure_hint(&hang);
+        assert!(h.contains("card 0 in r4d_ar_hc_write, card 1 in r4d_ar_gather_hc_write"), "{h}");
+        assert!(!rad_failure_hint(&hang[..1]).contains("reference implementation"), "the --kernels line alone is no failure");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::app::App;
 use super::devices::{gpu_gtt, gpu_stats, Device};
+use super::fleet::FLEET_QUEUES_MIB;
 use super::pane::{cap_side, Mon};
 use super::proc::{self, Proc, ProcMsg};
 use super::radiance::*;
@@ -44,6 +45,22 @@ pub struct Probe {
     pub placed: usize,
     /// Radiance's warning that the experts do not fit beside one full-length sequence
     pub short: Option<(f64, f64, f64)>,
+    pub pass: FitPass,
+}
+
+/// Which of Fit's two plan checks a run is. Fit checks the card alone, then the card less what a
+/// fleet keeps of it (fleet_reserve_mib), and sets the context from the second, so a pinned model
+/// loads in the fleet.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct FitPass {
+    /// MiB a fleet keeps of each card beside this model; 0 for the check of the card alone
+    pub reserve: i64,
+    /// the KV pool the card alone holds (tokens), known once the first check is done
+    pub alone: i64,
+    /// the context that first check was measured at
+    pub alone_ctx: i64,
+    /// Fit's ceiling for this run (r_ctx_ceiling), recorded with its plans as `aim`
+    pub aim: i64,
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -98,6 +115,9 @@ impl App {
         o.insert("r_gen_auto".into(), v.var_b("r_gen_auto").into());
         o.insert("r_tp_attn_split".into(), list_or(v.var_s("r_tp_attn_split"), &RAD_ATTN_SPLIT, "heads").into());
         o.insert("r_p2p".into(), list_or(v.var_s("r_p2p"), &RAD_P2P, "auto").into());
+        for &(k, _, d) in RAD_CHOICE_OPTS.iter() {
+            o.insert(k.into(), list_or(v.var_s(k), rad_choice_values(k), d).into());
+        }
         for t in RAD_TEXT_OPTS.iter() {
             o.insert(t.key.into(), Value::from(v.var_s(t.key).trim().to_string()));
         }
@@ -174,16 +194,33 @@ impl App {
         if gb(s, "r_disk_tier", false) {
             vals.push("disktier".into());
         }
+        // a step pass grows the activation arena; a suffix step widens the verify window to 7
+        if gs(s, "r_span_pass", "piece") == "step" {
+            vals.push("spanpass=step".into());
+        }
+        if gs(s, "r_draft_suffix", "off") == "on" {
+            vals.push("suffix".into());
+        }
         format!("{}|{}", names.join("+"), vals.join(","))
     }
 
     /// The KV pool recorded for this model and these memory settings.
     pub fn r_pool(&self, p: usize, s: &Opts) -> Option<Opts> {
+        self.r_pool_at(p, &self.r_pool_fp(p, s))
+    }
+
+    /// The plan for these settings in a fleet: its key, and the MiB the fleet of the enabled
+    /// pins keeps of each card beside the model (FitPass::reserve).
+    pub fn r_fleet_fp(&self, p: usize, s: &Opts) -> (String, i64) {
+        let reserve = self.fleet_reserve(gi(s, "r_headroom", 96));
+        (format!("{}|fleet={reserve}", self.r_pool_fp(p, s)), reserve)
+    }
+
+    fn r_pool_at(&self, p: usize, fp: &str) -> Option<Opts> {
         let rel = &self.panes[p].model_var;
         let rec = self.settings.get_calib(&self.dev_key(p), rel)?;
-        let fp = self.r_pool_fp(p, s);
         rec.get("pools")
-            .and_then(|v| v.get(&fp))
+            .and_then(|v| v.get(fp))
             .and_then(|v| v.as_object())
             // a plan check recorded before it waited for placement may hold a pool for weights
             // that never fit (it stopped at the KV line)
@@ -387,19 +424,24 @@ impl App {
                 let src = if gs(pl, "source", "") == "probe" { "Fit's plan check" } else { "a real load" };
                 let when = gs(pl, "when", "");
                 let day = if when.len() >= 10 { format!(", {}", &when[..10]) } else { String::new() };
-                let l = match known {
-                    Some(c) if c > built + built / 20 => format!(
-                        "The card holds ≈ {} tokens of KV at these settings (from {src}{day}; that run asked for {})",
-                        fmt_thousands(c),
-                        fmt_thousands(built)
+                // one figure: the largest Context these settings run (memory and RoPE reach both
+                // counted), as Fit would set it
+                let fcap = r_ctx_ceiling(cap, &r_rope_of(&s)).unwrap_or(cap);
+                let max = r_fit_from(pl, seqs, fcap, cap);
+                let (ffp, _) = self.r_fleet_fp(p, &s);
+                let fmax = self.r_pool_at(p, &ffp).and_then(|f| r_fit_from(&f, seqs, fcap, cap));
+                let l = match max {
+                    Some(m) => format!(
+                        "Max Context with these settings: {}{} (from {src}{day})",
+                        fmt_thousands(m),
+                        match fmax {
+                            Some(f) if f < m => format!("; in Fleet mode {}", fmt_thousands(f)),
+                            _ => String::new(),
+                        }
                     ),
-                    Some(_) => format!("KV pool {} tokens - all the card holds at these settings (from {src}{day})", fmt_thousands(built)),
                     None => {
                         yellow = true;
-                        format!(
-                            "KV pool {} tokens (from {src}{day}) - only what that run asked for; the card may hold more: press Fit to check",
-                            fmt_thousands(built)
-                        )
+                        "Max Context with these settings not measured yet - press Fit".to_string()
                     }
                 };
                 lines.push(l);
@@ -414,10 +456,12 @@ impl App {
                         l2 += &format!("  •  the pool holds {per:.1} full-length sessions (fine for shorter chats; a full one in every seq would preempt)");
                         yellow = true;
                     } else {
-                        l2 += &format!("  •  fits ×{per:.1}");
+                        l2 += "  •  fits";
                     }
-                    let fit = r_fit_ctx(tokens, seqs, cap);
-                    l2 += &format!("  •  Fit → {}", fmt_thousands(fit));
+                    if let Some(f) = fmax.filter(|&f| ectx > f && ectx <= tokens) {
+                        l2 += &format!("  •  too long for Fleet mode (max {} there): a normal Load is fine", fmt_thousands(f));
+                        yellow = true;
+                    }
                     lines.push(l2);
                 }
             }
@@ -428,7 +472,7 @@ impl App {
         }
         // YaRN (Advanced → RoPE scaling) stretches the trained length: FACTOR × ORIG (default the
         // container's own)
-        let reach = match rope_spec(&gs(&s, "r_rope", "")) {
+        let reach = match rope_spec(&r_rope_of(&s)) {
             Ok(Some((f, orig))) => Some((orig.unwrap_or(cap) as f64 * f) as i64),
             _ => None,
         };
@@ -448,7 +492,7 @@ impl App {
                 }
                 None => {
                     warn.push(format!(
-                        "Context exceeds the model's training length ({}) - set Advanced → RoPE scaling to yarn:FACTOR to go past it",
+                        "Context exceeds the model's training length ({}) - set Advanced → RoPE scaling to a YaRN factor (e.g. 2) to go past it",
                         fmt_thousands(cap)
                     ));
                     yellow = true;
@@ -461,6 +505,13 @@ impl App {
             warn.push(format!(
                 "Control vector: only Qwen3.8-Flash-Next (qwen4exp) applies one; Radiance refuses to start this {} container with it - set it to disabled",
                 if arch.is_empty() { "unknown" } else { arch.as_str() }
+            ));
+            red = true;
+        }
+        // these plugins stop at load on any YaRN override (arch/gemma4, gemma3, spark25_*)
+        if matches!(rope_spec(&r_rope_of(&s)), Ok(Some(_))) && ["gemma4", "gemma3", "spark25"].iter().any(|a| arch.starts_with(a)) {
+            warn.push(format!(
+                "RoPE scaling: Radiance's {arch} plugin does not implement it and refuses to start (Load and Fit fail) - clear it"
             ));
             red = true;
         }
@@ -491,6 +542,11 @@ impl App {
         let bad: Vec<String> = RAD_TEXT_OPTS.iter().filter_map(|o| text_opt_problem(o, &gs(&s, o.key, ""))).collect();
         if !bad.is_empty() {
             warn.push(format!("{} - Radiance refuses the start", bad.join("; ")));
+            red = true;
+        }
+        let combo = rad_combo_problems(&s);
+        if !combo.is_empty() {
+            warn.push(format!("{} - Radiance refuses the start", combo.join("; ")));
             red = true;
         }
         if ctx == 0 {
@@ -640,9 +696,22 @@ impl App {
     // ================================================================ fit ==
     pub fn r_fit(&mut self, p: usize) {
         if self.panes[p].r_probe.is_some() || self.panes[p].r_probe_next.is_some() {
+            // which check was running (or waiting for the last one's VRAM), for the log
+            let reserve = match (&self.panes[p].r_probe, &self.panes[p].r_probe_next) {
+                (Some(pr), _) => pr.pass.reserve,
+                (None, Some(next)) => next.4.reserve,
+                _ => 0,
+            };
+            let which = if reserve > 0 { "check 2 of 2 (Fleet mode)" } else { "check 1 of 2 (normal Load)" };
+            let ctx = fmt_thousands(gi(&self.r_current_options(p), "ctx", 0));
             self.panes[p].r_probe_next = None;
             self.r_probe_stop(p);
-            self.set_top_status(format!("{} pane: Fit's plan check cancelled", cap_side(self.panes[p].side)));
+            self.append_log(p, &[format!("[LLM Duo] Fit cancelled during {which} - Context left at {ctx}")]);
+            self.set_top_status(format!("{} pane: Fit cancelled during {which} - Context left at {ctx}", cap_side(self.panes[p].side)));
+            self.msg(
+                "info",
+                &format!("Fit cancelled during {which} (you pressed Fit while it ran).\n\nContext is left at {ctx}: Fit sets it only after both checks finish. Press Fit again and let it run to the end."),
+            );
             return;
         }
         if self.panes[p].proc.is_some() {
@@ -654,45 +723,92 @@ impl App {
             return;
         };
         let s = self.r_current_options(p);
-        if let Some(pl) = self.r_pool(p, &s) {
-            if let Some(cap) = pool_capacity(&pl) {
-                self.r_apply_fit(p, cap, &gs(&pl, "source", ""));
+        let rope = r_rope_of(&s);
+        let train = info.n_ctx_train;
+        let ctx = match r_ctx_ceiling(train, &rope) {
+            Ok(c) => c,
+            Err(e) => {
+                self.msg("warning", &format!("Fit did not run: RoPE scaling '{rope}' {e}.\n\nFix it (or clear it) and press Fit again."));
                 return;
             }
-            // recorded before LLM Duo read the budget table: that pool is only what was asked for
+        };
+        let seqs = gi(&s, "parallel", 1).max(1);
+        // a recorded plan only counts for the context Fit would pick (r_fit_from)
+        let usable = |pl: &Opts| r_fit_from(pl, seqs, ctx, train).is_some();
+        let Some(alone) = self.r_pool(p, &s).filter(|pl| usable(pl)) else {
+            self.r_probe_start(p, ctx, None, None, 0, FitPass { aim: ctx, ..FitPass::default() });
+            return;
+        };
+        let (fp, reserve) = self.r_fleet_fp(p, &s);
+        match self.r_pool_at(p, &fp).filter(|pl| usable(pl)) {
+            Some(fleet) => self.r_apply_fit(p, &alone, &fleet, reserve, true),
+            None => {
+                let pass = FitPass { reserve, alone: pool_capacity(&alone).unwrap_or(0), alone_ctx: gi(&alone, "ctx", 0), aim: ctx };
+                self.r_probe_start(p, ctx, None, None, 0, pass)
+            }
         }
-        let ctx = if info.n_ctx_train > 0 { info.n_ctx_train } else { 0 };
-        self.r_probe_start(p, ctx, None, None, 0);
     }
 
-    fn r_apply_fit(&mut self, p: usize, tokens: i64, source: &str) {
+    /// Sets the context from the fleet's plan (the card less `reserve` MiB) and says what the
+    /// card alone holds. `recorded`: the plans are earlier measurements (no check ran).
+    fn r_apply_fit(&mut self, p: usize, alone_pl: &Opts, fleet_pl: &Opts, reserve: i64, recorded: bool) {
         let s = self.r_current_options(p);
         let seqs = gi(&s, "parallel", 1).max(1);
-        let cap = self.panes[p].info_r().map(|i| i.n_ctx_train).unwrap_or(0);
-        if tokens < 1024 {
-            self.msg("warning", &format!("Radiance's KV pool holds only {} tokens with these settings.\n\nTry: the i8 KV cache, a smaller Batch tokens or Max seqs, Vision tower → ram, or a Host pool (MoE models).", tokens));
+        let train = self.panes[p].info_r().map(|i| i.n_ctx_train).unwrap_or(0);
+        let rope = r_rope_of(&s);
+        let cap = r_ctx_ceiling(train, &rope).unwrap_or(train);
+        let (alone, fleet) = (pool_capacity(alone_pl).unwrap_or(0), pool_capacity(fleet_pl).unwrap_or(0));
+        if fleet < 1024 {
+            self.msg("warning", &format!("With these settings the max Context in Fleet mode is under 1,024 ({} for a normal Load).\n\nTry: the i8 KV cache, a smaller Batch tokens or Max seqs, Vision tower → ram, or a Host pool (MoE models).", fmt_thousands(r_fit_ctx(alone, seqs, cap))));
             return;
         }
-        let ctx = r_fit_ctx(tokens, seqs, cap);
+        // None only when the options changed while the plan check ran
+        let (Some(ctx), Some(ctx_alone)) = (r_fit_from(fleet_pl, seqs, cap, train), r_fit_from(alone_pl, seqs, cap, train)) else {
+            self.msg("info", "Fit stopped: the options changed while its plan check ran. Press Fit again.");
+            return;
+        };
+        // the same context again would only repeat the status line: say why nothing moved
+        // one figure, the largest Context these settings run, and what sets it
+        let limit = if cap > 0 && fleet / seqs >= cap && ctx >= r_fit_ctx(cap, 1, cap) {
+            if cap > train {
+                format!("RoPE scaling {} ({} trained × the factor); raise the factor to go further", rope_flag(&rope), fmt_thousands(train))
+            } else {
+                "the model's training length; set Advanced → RoPE scaling to go further".to_string()
+            }
+        } else {
+            "GPU memory".to_string()
+        };
+        // Fit sets the Fleet mode figure so a pinned model loads there; name it only when it is lower
+        let fleet_note = if ctx_alone > ctx {
+            format!(" (Fleet mode, which keeps {reserve} MiB of each card; a normal Load runs {})", fmt_thousands(ctx_alone))
+        } else {
+            String::new()
+        };
+        if gi(&s, "ctx", 0) == ctx {
+            self.msg(
+                "info",
+                &format!(
+                    "Context {} is already the max with these settings{fleet_note}.\n\nLimit: {limit}.{}",
+                    fmt_thousands(ctx),
+                    if recorded { "\n\n(From the plan already measured for these settings; no new check ran.)" } else { "" }
+                ),
+            );
+            return;
+        }
         self.set_var_notify(p, "ctx", Value::from(ctx.to_string()));
-        self.set_top_status(
-            format!(
-                "{} pane: Fit chose context {} (the card holds ≈ {} tokens of KV{}{})",
-                cap_side(self.panes[p].side),
-                fmt_thousands(ctx),
-                fmt_thousands(tokens),
-                if seqs > 1 { format!(" ÷ {seqs} seqs") } else { String::new() },
-                if source == "probe" { ", from the plan check" } else { ", measured at load" }
-            ) + if cap != 0 && ctx >= cap { "  •  the model's max" } else { "" },
-        );
+        self.set_top_status(format!(
+            "{} pane: Fit set Context {} - the max with these settings{fleet_note}  •  limit: {limit}",
+            cap_side(self.panes[p].side),
+            fmt_thousands(ctx),
+        ));
     }
 
     /// Start radiance with these settings and stop it once the startup log states the KV pool.
-    fn r_probe_start(&mut self, p: usize, ctx: i64, lo: Option<i64>, hi: Option<i64>, tries: u32) {
+    fn r_probe_start(&mut self, p: usize, ctx: i64, lo: Option<i64>, hi: Option<i64>, tries: u32, pass: FitPass) {
         // the last plan check still holds its VRAM until it exits, and Radiance budgets only
         // what is free when it starts
         if self.r_probe_releasing(p) {
-            self.panes[p].r_probe_next = Some((ctx, lo, hi, tries));
+            self.panes[p].r_probe_next = Some((ctx, lo, hi, tries, pass));
             self.panes[p].state = "Checking plan".into();
             return;
         }
@@ -712,6 +828,15 @@ impl App {
         // a port of its own so a plan check never collides with a running server
         if let Some(i) = cmd.iter().position(|a| a == "--port") {
             cmd[i + 1] = (gi(&s, "port", 8080) + 37).to_string();
+        }
+        // the fleet's check: the card less what a fleet keeps of it, as more headroom for this
+        // run only (the pane's Headroom is not changed)
+        if pass.reserve > 0 {
+            let head = (gi(&s, "r_headroom", 96) + pass.reserve).to_string();
+            match cmd.iter().position(|a| a == "--gpu-headroom-mib") {
+                Some(i) => cmd[i + 1] = head,
+                None => cmd.extend(["--gpu-headroom-mib".to_string(), head]),
+            }
         }
         let env_extra = self.r_env(p);
         let mut env: Vec<(String, String)> = std::env::vars().collect();
@@ -734,7 +859,10 @@ impl App {
                 return;
             }
         };
-        let fp = self.r_pool_fp(p, &s);
+        let fp = match pass.reserve {
+            0 => self.r_pool_fp(p, &s),
+            r => format!("{}|fleet={r}", self.r_pool_fp(p, &s)),
+        };
         let rel = self.panes[p].model_var.clone();
         self.panes[p].r_probe = Some(Probe {
             proc: pr,
@@ -756,13 +884,21 @@ impl App {
             ranks: self.r_devs(p).len().max(1),
             placed: 0,
             short: None,
+            pass,
         });
         let shown = format!(
             "$ {} {}",
             env_text(&env_extra),
             shlex_join(&cmd)
         );
-        let mut log = vec![format!("[LLM Duo] Fit: plan check (stopped once Radiance states its KV pool and places the weights){}", if ctx > 0 { format!(" at context {}", fmt_thousands(ctx)) } else { String::new() }), shown];
+        let which = match pass.reserve {
+            0 => "check 1 of 2 - normal Load (the model on its own server)".to_string(),
+            r => format!(
+                "check 2 of 2 - Fleet mode (the fleet keeps {r} MiB of each card: {FLEET_QUEUES_MIB} MiB of kept queues{})",
+                if r > FLEET_QUEUES_MIB { format!(" + {} MiB up to the largest Headroom among the pins", r - FLEET_QUEUES_MIB) } else { String::new() }
+            ),
+        };
+        let mut log = vec![format!("[LLM Duo] Fit: {which} (stopped once Radiance states its KV pool and places the weights){}", if ctx > 0 { format!(" at context {}", fmt_thousands(ctx)) } else { String::new() }), shown];
         log.extend(super::radiance::yaml_log_lines(&yaml));
         self.append_log(p, &log);
         self.set_top_status(format!(
@@ -808,7 +944,7 @@ impl App {
         }
         if self.panes[p].r_probe_dying.is_some() && !self.r_probe_releasing(p) {
             match self.panes[p].r_probe_next.take() {
-                Some((ctx, lo, hi, tries)) => self.r_probe_start(p, ctx, lo, hi, tries),
+                Some((ctx, lo, hi, tries, pass)) => self.r_probe_start(p, ctx, lo, hi, tries, pass),
                 // its VRAM is free now: the estimate's "free now" reads right again
                 None => self.update_estimate(p),
             }
@@ -907,7 +1043,7 @@ impl App {
         let got = !failed && pr.kv.is_some() && placed;
         if got {
             let (kv, backs, sessions, fp, rel, ctx) = (pr.kv.unwrap(), pr.backs, pr.sessions, pr.fp.clone(), pr.rel.clone(), pr.ctx);
-            let (seqs, hi, tries) = (pr.seqs, pr.hi, pr.tries);
+            let (seqs, hi, tries, pass) = (pr.seqs, pr.hi, pr.tries, pr.pass);
             let capacity = pr.budget.capacity();
             self.r_probe_stop(p);
             // the pool is capped at Max seqs x context: a pool that big may hide a larger one.
@@ -917,30 +1053,51 @@ impl App {
                 if h - ctx > 4096 && tries < 8 {
                     let mid = ((ctx + h) / 2 / 1024 * 1024).max(ctx + 1024);
                     self.append_log(p, &[format!("[LLM Duo] Fit: {} fits - trying {}", fmt_thousands(ctx), fmt_thousands(mid))]);
-                    self.r_probe_start(p, mid, Some(ctx), Some(h), tries + 1);
+                    self.r_probe_start(p, mid, Some(ctx), Some(h), tries + 1, pass);
                     return;
                 }
             }
             let cap = capacity.unwrap_or(kv).max(kv);
-            self.append_log(p, &[format!(
-                "[LLM Duo] Fit: Radiance plans a KV pool of {} tokens{} - plan check stopped",
-                fmt_thousands(kv),
-                if cap > kv { format!("; the card could hold ≈ {}", fmt_thousands(cap)) } else { String::new() }
-            )]);
-            self.r_save_pool(
-                p,
-                &rel,
-                &fp,
-                json!({"kv_tokens": kv, "cap_tokens": cap, "backs": backs, "sessions": sessions, "ctx": ctx, "source": "probe", "placed": true, "when": now_iso()}),
-            );
+            // the largest Context these settings run, as Fit sets it (memory and RoPE reach)
+            let train = self.panes[p].info_r().map(|i| i.n_ctx_train).unwrap_or(0);
+            let ceil = r_ctx_ceiling(train, &r_rope_of(&self.r_current_options(p))).unwrap_or(train);
+            let max = |tokens: i64, at: i64| {
+                let pl = json!({"cap_tokens": tokens, "ctx": at, "aim": pass.aim});
+                pl.as_object().and_then(|o| r_fit_from(o, seqs, ceil, train)).unwrap_or(at)
+            };
+            let summary = if pass.reserve > 0 {
+                format!(
+                    "2 of 2 - Fleet mode: max Context {} (normal Load: {})",
+                    fmt_thousands(max(cap, ctx)),
+                    fmt_thousands(max(pass.alone, pass.alone_ctx))
+                )
+            } else {
+                format!(
+                    "1 of 2 - normal Load: max Context {}; check 2 (Fleet mode) runs next, and Context is set after it",
+                    fmt_thousands(max(cap, ctx))
+                )
+            };
+            self.append_log(p, &[format!("[LLM Duo] Fit check {summary} - plan check stopped")]);
+            // `aim`: this plan came from Fit's search down from that ceiling, so its context is the
+            // largest that fit (r_fit_from)
+            let data = json!({"kv_tokens": kv, "cap_tokens": cap, "backs": backs, "sessions": sessions, "ctx": ctx, "aim": pass.aim, "source": "probe", "placed": true, "when": now_iso()});
+            self.r_save_pool(p, &rel, &fp, data.clone());
             if self.panes[p].model_var == rel {
-                self.r_apply_fit(p, cap, "probe");
+                if pass.reserve == 0 {
+                    // the second check: the card less what a fleet keeps of it
+                    let (_, reserve) = self.r_fleet_fp(p, &self.r_current_options(p));
+                    self.r_probe_start(p, ctx, None, None, 0, FitPass { reserve, alone: cap, alone_ctx: ctx, aim: pass.aim });
+                    return;
+                }
+                let alone_pl = json!({"cap_tokens": pass.alone, "ctx": pass.alone_ctx, "aim": pass.aim});
+                let (Some(alone_pl), Some(fleet_pl)) = (alone_pl.as_object(), data.as_object()) else { return };
+                self.r_apply_fit(p, alone_pl, fleet_pl, pass.reserve, false);
                 self.update_estimate(p);
             }
             return;
         }
         let lines = pr.lines.clone();
-        let (ctx, lo, tries, short, ranks) = (pr.ctx, pr.lo, pr.tries, pr.short, pr.ranks);
+        let (ctx, lo, tries, short, ranks, pass) = (pr.ctx, pr.lo, pr.tries, pr.short, pr.ranks, pr.pass);
         if let Some(rc) = exit {
             self.panes[p].r_probe = None;
             self.panes[p].state = "Stopped".into();
@@ -950,8 +1107,20 @@ impl App {
             // the experts need more of the card than one full-length sequence's cache leaves:
             // the cache shrinks with the context, so a context that frees `deficit` fits
             let shortfall = short.filter(|_| didnt_fit).map(|(kv1, exp, need)| (kv1, (need - exp).max(0.0)));
+            // the fleet's check failing leaves the Context as it was: say what the card alone held
+            let fleet_note = if pass.reserve > 0 {
+                format!(
+                    "This was Fit's Fleet mode check (the fleet keeps {} MiB of each card). Context is left as it was.\n\n",
+                    pass.reserve
+                )
+            } else {
+                String::new()
+            };
             if let Some((kv1, deficit)) = shortfall {
                 if deficit >= kv1 * 0.95 || (ctx > 0 && ctx <= 4096) {
+                    if !fleet_note.is_empty() {
+                        self.append_log(p, &[format!("[LLM Duo] Fit: {}", fleet_note.trim_end())]);
+                    }
                     self.r_report_no_fit(p, ctx, kv1, deficit, ranks);
                     return;
                 }
@@ -972,11 +1141,17 @@ impl App {
                     // bisection done: the largest context that started
                     let l = lo.unwrap_or(next);
                     self.append_log(p, &[format!("[LLM Duo] Fit: largest context that starts ≈ {}", fmt_thousands(l))]);
-                    self.r_probe_start(p, l, None, None, 9);
+                    self.r_probe_start(p, l, None, None, 9, pass);
                     return;
                 }
                 self.append_log(p, &[format!("[LLM Duo] Fit: {} did not fit - trying {}", if ctx == 0 { "the training context".to_string() } else { fmt_thousands(ctx) }, fmt_thousands(next))]);
-                self.r_probe_start(p, next, lo, Some(hi), tries + 1);
+                self.r_probe_start(p, next, lo, Some(hi), tries + 1, pass);
+                return;
+            }
+            // a recognised refusal is the whole story: name it, and leave the output to the log
+            if !hint.is_empty() && !didnt_fit {
+                self.msg("warning", &format!("Fit's plan check failed: {hint}\n\nContext is left as it was. Radiance's full output is in the log."));
+                self.set_top_status(format!("{} pane: Fit's plan check failed - {hint}", cap_side(self.panes[p].side)));
                 return;
             }
             let tail: Vec<String> = lines.iter().rev().take(14).rev().cloned().collect();
@@ -984,7 +1159,7 @@ impl App {
                 self.msg(
                     "warning",
                     &format!(
-                        "Radiance's plan did not fit{} (exit code {rc}), and Fit found no smaller context that does.\n\n{}Its log says what did not fit (the 'DID NOT FIT' block). Try: Dual GPU mode, a Host pool (MoE models), the i8 KV cache, or Vision tower → ram.\n\nLast lines:\n{}",
+                        "{fleet_note}Radiance's plan did not fit{} (exit code {rc}), and Fit found no smaller context that does.\n\n{}Its log says what did not fit (the 'DID NOT FIT' block). Try: Dual GPU mode, a Host pool (MoE models), the i8 KV cache, or Vision tower → ram.\n\nLast lines:\n{}",
                         if ctx > 0 { format!(" at context {}", fmt_thousands(ctx)) } else { String::new() },
                         if hint.is_empty() { String::new() } else { format!("Likely cause: {hint}\n\n") },
                         tail.join("\n")
@@ -996,7 +1171,7 @@ impl App {
             self.msg(
                 "warning",
                 &format!(
-                    "Radiance's plan check ended (exit code {rc}) before it stated its KV pool.\n\n{}{}\n\nLast lines:\n{}",
+                    "{fleet_note}Radiance's plan check ended (exit code {rc}) before it stated its KV pool.\n\n{}{}\n\nLast lines:\n{}",
                     if hint.is_empty() { String::new() } else { format!("Likely cause: {hint}\n\n") },
                     "Fit can still be done by hand: Load once and read 'KV pool' in Status - Fit reuses that figure afterwards.",
                     tail.join("\n")
@@ -1101,6 +1276,12 @@ impl App {
         if gi(&s, "r_prefill_span", 1) > 1 {
             push("--prefill-span", gi(&s, "r_prefill_span", 1).to_string());
         }
+        for &(k, flag, d) in RAD_CHOICE_OPTS.iter() {
+            let v = gs(&s, k, d);
+            if v != d {
+                push(flag, v);
+            }
+        }
         let re = gs(&s, "r_reasoning", "(default)");
         if re != "(default)" && !re.is_empty() {
             push("--reasoning-effort", re);
@@ -1122,7 +1303,7 @@ impl App {
         for t in RAD_TEXT_OPTS.iter() {
             let v = gs(&s, t.key, "");
             if !v.trim().is_empty() {
-                push(t.flag, v.trim().to_string());
+                push(t.flag, if t.key == "r_rope" { rope_flag(&v) } else { v.trim().to_string() });
             }
         }
         if devs.len() > 1 {
@@ -1538,7 +1719,44 @@ pub fn pool_capacity(pl: &Opts) -> Option<i64> {
     if kv > 0 && backs < 99.5 { Some(kv) } else { None }
 }
 
-/// Largest context for `seqs` sequences in a pool of `tokens`, capped at the training length.
+/// The RoPE scaling a launch uses: `--rope-scaling` in Extra args (it comes later on the command
+/// line), else Advanced → RoPE scaling.
+pub fn r_rope_of(s: &Opts) -> String {
+    let extra = shlex_split(&gs(s, "extra", "")).unwrap_or_default();
+    super::fleet::flag_value(&extra, "--rope-scaling").unwrap_or_else(|| gs(s, "r_rope", ""))
+}
+
+/// Fit's ceiling: the training length `train`, or with `rope` = yarn:FACTOR[:ORIG] the positions
+/// YaRN reaches (FACTOR × ORIG, ORIG defaulting to `train`, as Radiance computes it). 0: unknown.
+pub fn r_ctx_ceiling(train: i64, rope: &str) -> Result<i64, String> {
+    Ok(match rope_spec(rope)? {
+        Some((f, orig)) => (orig.unwrap_or(train) as f64 * f) as i64,
+        None => train,
+    })
+}
+
+/// Fit's context from a recorded plan `pl` under the ceiling `ceil`, or None when it needs a new
+/// plan check. A plan holds only up to the context it was measured at (`ctx`, 0 = the training
+/// length `train`): buffers sized by the context, such as the rope table (max_ctx rows), take more
+/// of the card past it. A plan from Fit's own search down from `ceil` or above (`aim`) is the
+/// largest context that fit, so Fit stops there.
+pub fn r_fit_from(pl: &Opts, seqs: i64, ceil: i64, train: i64) -> Option<i64> {
+    let pick = r_fit_ctx(pool_capacity(pl)?, seqs, ceil);
+    let measured = match gi(pl, "ctx", 0) {
+        0 if train > 0 => train,
+        0 => i64::MAX,
+        c => c,
+    };
+    if pick <= measured {
+        Some(pick)
+    } else if ceil > 0 && gi(pl, "aim", 0) >= ceil {
+        Some(measured)
+    } else {
+        None
+    }
+}
+
+/// Largest context for `seqs` sequences in a pool of `tokens`, capped at `cap` (Fit's ceiling).
 pub fn r_fit_ctx(tokens: i64, seqs: i64, cap: i64) -> i64 {
     let mut m = tokens / seqs.max(1);
     if cap > 0 {
@@ -1571,6 +1789,49 @@ mod tests {
         assert_eq!(r_fit_ctx(262160, 2, 262144), 131072);
         assert_eq!(r_fit_ctx(100_000, 1, 0), 99328);
         assert_eq!(r_fit_ctx(1500, 1, 0), 1280);
+    }
+
+    #[test]
+    fn ctx_ceiling() {
+        assert_eq!(r_ctx_ceiling(262144, ""), Ok(262144));
+        assert_eq!(r_ctx_ceiling(262144, "none"), Ok(262144));
+        assert_eq!(r_ctx_ceiling(262144, "yarn:2"), Ok(524288));
+        assert_eq!(r_ctx_ceiling(262144, "2.5"), Ok(655360));
+        assert_eq!(r_ctx_ceiling(262144, "yarn:4:32768"), Ok(131072));
+        assert!(r_ctx_ceiling(262144, "yarn:1").is_err());
+    }
+
+    #[test]
+    fn rope_of() {
+        let o = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(r_rope_of(&o(json!({"extra": "--rope-scaling yarn:2.5", "r_rope": ""}))), "yarn:2.5");
+        assert_eq!(r_rope_of(&o(json!({"extra": "--x 1 --rope-scaling=yarn:2", "r_rope": "yarn:4"}))), "yarn:2");
+        assert_eq!(r_rope_of(&o(json!({"extra": "", "r_rope": "yarn:4"}))), "yarn:4");
+        // the screenshot's case: yarn:2.5 over 262,144
+        assert_eq!(r_ctx_ceiling(262144, &r_rope_of(&o(json!({"extra": "--rope-scaling yarn:2.5"})))), Ok(655360));
+    }
+
+    #[test]
+    fn fit_from() {
+        let o = |v: Value| v.as_object().unwrap().clone();
+        // Dark Scarlett's plan from a load at 262,144 (the training length): the card holds 439,850
+        let load = o(json!({"kv_tokens": 262144, "cap_tokens": 439850, "ctx": 262144, "source": "load"}));
+        assert_eq!(r_fit_from(&load, 1, 262144, 262144), Some(262144));
+        // yarn:2 lifts the ceiling past what that plan was measured at: a new check is needed
+        assert_eq!(r_fit_from(&load, 1, 524288, 262144), None);
+        // a load at ctx 0 counts as the training length
+        let zero = o(json!({"kv_tokens": 262144, "cap_tokens": 439850, "ctx": 0}));
+        assert_eq!(r_fit_from(&zero, 1, 262144, 262144), Some(262144));
+        // Fit's search from 524,288 down: 438,272 fit, so Fit stops there and reuses it
+        let probe = o(json!({"kv_tokens": 438272, "cap_tokens": 439850, "ctx": 438272, "aim": 524288, "source": "probe"}));
+        assert_eq!(r_fit_from(&probe, 1, 524288, 262144), Some(438272));
+        // ...but not for a higher ceiling than that search had
+        assert_eq!(r_fit_from(&probe, 1, 1048576, 262144), None);
+        // a check measured at the ceiling that fit there whole
+        let whole = o(json!({"kv_tokens": 500000, "cap_tokens": 600000, "ctx": 524288, "aim": 524288}));
+        assert_eq!(r_fit_from(&whole, 1, 524288, 262144), Some(524288));
+        // a pool that was only what was asked for says nothing about the card
+        assert_eq!(r_fit_from(&o(json!({"kv_tokens": 1000, "backs": 100.0})), 1, 262144, 262144), None);
     }
 }
 

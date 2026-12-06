@@ -150,7 +150,7 @@ pub struct Mon {
 }
 
 pub const BOOL_VARS: [&str; 8] = ["jinja", "relax_tpl", "dual_moe_spread", "eager", "text_only", "kquiet", "r_disk_tier", "r_gen_auto"];
-pub const ALL_VARS: [&str; 78] = [
+pub const ALL_VARS: [&str; 88] = [
     "ctx", "ngl", "fa", "kv", "n_cpu_moe", "parallel", "threads", "batch", "ubatch", "port", "jinja", "relax_tpl",
     "dual_strategy", "dual_mode", "dual_ts", "dual_first", "dual_moe_spread", "mmproj", "mtp", "mtp_n", "extra",
     "cache_ram", "kv_offload",
@@ -162,6 +162,9 @@ pub const ALL_VARS: [&str; 78] = [
     "r_cvec", "r_state_dtype", "r_kv_resident", "r_weight_prefetch", "r_disk_tier", "r_tp_attn_split", "r_p2p", "r_gen_auto",
     "r_rope", "r_prefill_interleave", "r_prefix_ttl", "r_temp", "r_top_k", "r_top_p", "r_min_p", "r_typical_p", "r_presence", "r_frequency",
     "r_rep_pen", "r_rep_last_n", "r_dry_mult", "r_dry_base", "r_dry_len", "r_dry_last_n", "r_xtc_prob", "r_xtc_thresh", "r_max_tokens",
+    // Radiance: Prefill & drafting
+    "r_span_pass", "r_span_first", "r_span_min", "r_busy_chunk", "r_prefix_resume", "r_draft_coupling", "r_draft_verify",
+    "r_draft_depth", "r_depth_load", "r_draft_suffix",
     // llama.cpp Dual GPU: the card the MTP drafter runs on ("(auto)" or a device id)
     "mtp_dev",
 ];
@@ -240,8 +243,8 @@ pub struct Pane {
     pub r_probe: Option<super::pane_r::Probe>,
     /// a stopped plan check still exiting: its VRAM is not free until it has
     pub r_probe_dying: Option<Arc<std::sync::Mutex<std::process::Child>>>,
-    /// the next plan check (ctx, lo, hi, tries), started once the last one has exited
-    pub r_probe_next: Option<(i64, Option<i64>, Option<i64>, u32)>,
+    /// the next plan check (ctx, lo, hi, tries, pass), started once the last one has exited
+    pub r_probe_next: Option<(i64, Option<i64>, Option<i64>, u32, super::pane_r::FitPass)>,
     /// devices of the running load (for HIP_VISIBLE_DEVICES / monitors)
     pub r_devs: Vec<Device>,
     pub r_stats: Option<Value>,
@@ -893,6 +896,80 @@ impl App {
         if self.has_timer(&Timer::Save(p)) {
             self.save_options(p);
         }
+    }
+
+    // ============================================================= profiles ==
+    /// Saved profiles of the pane's model on this GPU (or GPU pair) and backend.
+    pub fn profile_names(&self, p: usize) -> Vec<String> {
+        let rel = &self.panes[p].model_var;
+        if rel.is_empty() || self.panes[p].device.is_none() {
+            return vec![];
+        }
+        self.settings.profile_names(&self.dev_key(p), rel)
+    }
+
+    /// The saved profile the options on screen match, if any (as load_profile compares them).
+    pub fn current_profile(&self, p: usize) -> Option<String> {
+        let rel = &self.panes[p].model_var;
+        if rel.is_empty() || self.panes[p].device.is_none() {
+            return None;
+        }
+        let (key, cur) = (self.dev_key(p), self.current_options(p));
+        self.settings.profile_names(&key, rel).into_iter().find(|n| self.settings.get_profile(&key, rel, n).as_ref() == Some(&cur))
+    }
+
+    /// Store the options on screen under `name` (replacing a profile of that name).
+    pub fn save_profile(&mut self, p: usize, name: &str) {
+        let name = name.trim();
+        let rel = self.panes[p].model_var.clone();
+        if name.is_empty() || rel.is_empty() || self.panes[p].device.is_none() {
+            return;
+        }
+        self.flush_save(p);
+        let (key, opts) = (self.dev_key(p), self.current_options(p));
+        self.settings.set_profile(&key, &rel, name, opts);
+        self.set_top_status(format!("{} pane: saved profile \"{name}\"", cap_side(self.panes[p].side)));
+    }
+
+    /// Make a saved profile the current options (they are restored like a model selection).
+    /// Unless `confirmed`, first asks when the options on screen match no saved profile, since
+    /// loading would lose them.
+    pub fn load_profile(&mut self, p: usize, name: &str, confirmed: bool) {
+        let rel = self.panes[p].model_var.clone();
+        if self.panes[p].proc.is_some() || rel.is_empty() || self.panes[p].device.is_none() {
+            return;
+        }
+        let key = self.dev_key(p);
+        let Some(opts) = self.settings.get_profile(&key, &rel, name) else { return };
+        if !confirmed {
+            let cur = self.current_options(p);
+            let saved = self.settings.profile_names(&key, &rel).iter().any(|n| self.settings.get_profile(&key, &rel, n).as_ref() == Some(&cur));
+            if !saved {
+                let q = format!(
+                    "The current load options of {rel} are not saved in any profile, and loading \"{name}\" replaces them.\n\nLoad it anyway? (To keep them, choose No and use Save as… first.)"
+                );
+                self.ask(&q, "yesno", Pending::ProfileLoad { p, name: name.to_string() });
+                return;
+            }
+        }
+        self.cancel_timer(&Timer::Save(p));
+        self.settings.set_model(&key, &rel, opts);
+        self.on_model_selected(p);
+        self.set_top_status(format!("{} pane: loaded profile \"{name}\"", cap_side(self.panes[p].side)));
+    }
+
+    /// Ask, then delete (the key and model are fixed now, in case the pane changes meanwhile).
+    pub fn delete_profile(&mut self, p: usize, name: &str) {
+        let rel = self.panes[p].model_var.clone();
+        if rel.is_empty() || self.panes[p].device.is_none() {
+            return;
+        }
+        let dev = self.dev_key(p);
+        if self.settings.get_profile(&dev, &rel, name).is_none() {
+            return;
+        }
+        let q = format!("Delete the saved profile \"{name}\" of {rel}?\n\nThe current options are not changed.");
+        self.ask(&q, "yesno", Pending::ProfileDelete { dev, rel, name: name.to_string() });
     }
 
     // =============================================================== models ==

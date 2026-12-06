@@ -97,6 +97,10 @@ QQC2.Pane {
         r_cvec: "disabled", r_rope: "", r_state_dtype: "(default)", r_kv_resident: "0",
         r_weight_prefetch: "on", r_prefill_interleave: "", r_prefix_ttl: "", r_disk_tier: false
     })
+    readonly property var radPrefillDraft: ({
+        r_span_pass: "piece", r_span_first: "off", r_span_min: "", r_busy_chunk: "", r_prefix_resume: "exact",
+        r_draft_coupling: "off", r_draft_verify: "token", r_draft_depth: "fixed", r_depth_load: "off", r_draft_suffix: "off"
+    })
     readonly property var radSampling: ({
         r_temp: "", r_top_k: "", r_top_p: "", r_min_p: "", r_typical_p: "", r_presence: "",
         r_frequency: "", r_rep_pen: "", r_rep_last_n: "", r_dry_mult: "", r_dry_base: "",
@@ -215,6 +219,55 @@ QQC2.Pane {
             elide: Text.ElideRight
             HoverHandler { id: infoHover }
             HelpTip { text: modelInfo.truncated ? modelInfo.text : ""; shown: infoHover.hovered }
+        }
+
+        // ---------------------------------------------------------- profiles
+        // named option sets of this model on this GPU (or GPU pair) and backend
+        RowLayout {
+            Layout.fillWidth: true
+            visible: !!pd.model
+            OptLabel { text: "Profile"; help: pv.h("profile") }
+            QQC2.ComboBox {
+                id: profileBox
+                Layout.fillWidth: true
+                property var items: []
+                property string sig: ""
+                property string chosen: ""
+                property var src: pd.profiles || []
+                function sync() {
+                    const s = JSON.stringify(src)
+                    if (s !== sig) {
+                        sig = s
+                        items = src.slice()
+                    }
+                }
+                onSrcChanged: sync()
+                Component.onCompleted: sync()
+                model: items
+                enabled: items.length > 0
+                currentIndex: items.indexOf(chosen)
+                displayText: currentIndex >= 0 ? currentText : items.length ? "(choose a saved profile)" : "(none saved)"
+                onActivated: function (i) { chosen = items[i] }
+            }
+            QQC2.Button {
+                text: "Load"
+                icon.name: "document-open"
+                enabled: !pv.running && profileBox.currentIndex >= 0
+                onClicked: pv.act("loadProfile", { name: profileBox.chosen })
+                HelpTip { text: "Replace the current load options with this profile"; shown: parent.hovered }
+            }
+            QQC2.Button {
+                text: "Save as…"
+                icon.name: "document-save-as"
+                onClicked: profileDlg.show()
+                HelpTip { text: "Save the current load options as a named profile"; shown: parent.hovered }
+            }
+            QQC2.ToolButton {
+                icon.name: "edit-delete"
+                enabled: profileBox.currentIndex >= 0
+                onClicked: pv.act("deleteProfile", { name: profileBox.chosen })
+                HelpTip { text: "Delete this saved profile"; shown: parent.hovered }
+            }
         }
 
         // ------------------------------------------------------ load options
@@ -854,6 +907,47 @@ QQC2.Pane {
             }
 
             QQC2.ToolButton {
+                id: radPdBtn
+                checkable: true
+                readonly property int nSet: pv.radSetCount(pv.radPrefillDraft)
+                text: (checked ? "▾ " : "▸ ") + "Prefill & drafting" + (nSet > 0 ? "  (" + nSet + " set)" : "")
+                HelpTip { text: pv.h("r_prefill_draft"); shown: radPdBtn.hovered }
+            }
+            GridLayout {
+                visible: radPdBtn.checked
+                Layout.fillWidth: true
+                columns: rcol.w8 ? 8 : 4
+                columnSpacing: Kirigami.Units.smallSpacing
+                rowSpacing: Kirigami.Units.smallSpacing
+                OptLabel { text: "Span pass"; help: pv.h("r_span_pass") }
+                OptCombo { pane: pv; key: "r_span_pass"; values: pv.lists.rSpanPass || []; help: pv.h("r_span_pass") }
+                OptLabel { text: "Span first"; help: pv.h("r_span_first") }
+                OptCombo { pane: pv; key: "r_span_first"; values: pv.lists.rOffOn || []; help: pv.h("r_span_first") }
+                OptLabel { text: "Span min prompt"; help: pv.h("r_span_min") }
+                OptText {
+                    pane: pv; key: "r_span_min"; help: pv.h("r_span_min"); placeholderText: "auto"
+                    Layout.fillWidth: true; Layout.minimumWidth: Kirigami.Units.gridUnit * 4
+                }
+                OptLabel { text: "Busy prefill chunk"; help: pv.h("r_busy_chunk") }
+                OptText {
+                    pane: pv; key: "r_busy_chunk"; help: pv.h("r_busy_chunk"); placeholderText: "auto"
+                    Layout.fillWidth: true; Layout.minimumWidth: Kirigami.Units.gridUnit * 4
+                }
+                OptLabel { text: "Prefix resume"; help: pv.h("r_prefix_resume") }
+                OptCombo { pane: pv; key: "r_prefix_resume"; values: pv.lists.rPrefixResume || []; help: pv.h("r_prefix_resume") }
+                OptLabel { text: "Draft coupling"; help: pv.h("r_draft_coupling") }
+                OptCombo { pane: pv; key: "r_draft_coupling"; values: pv.lists.rOffOn || []; help: pv.h("r_draft_coupling") }
+                OptLabel { text: "Draft verify"; help: pv.h("r_draft_verify") }
+                OptCombo { pane: pv; key: "r_draft_verify"; values: pv.lists.rDraftVerify || []; help: pv.h("r_draft_verify") }
+                OptLabel { text: "Draft depth"; help: pv.h("r_draft_depth") }
+                OptCombo { pane: pv; key: "r_draft_depth"; values: pv.lists.rDraftDepth || []; help: pv.h("r_draft_depth") }
+                OptLabel { text: "Depth load"; help: pv.h("r_depth_load") }
+                OptCombo { pane: pv; key: "r_depth_load"; values: pv.lists.rOffOn || []; help: pv.h("r_depth_load") }
+                OptLabel { text: "Draft suffix"; help: pv.h("r_draft_suffix") }
+                OptCombo { pane: pv; key: "r_draft_suffix"; values: pv.lists.rOffOn || []; help: pv.h("r_draft_suffix") }
+            }
+
+            QQC2.ToolButton {
                 id: radSampBtn
                 checkable: true
                 readonly property int nSet: pv.radSetCount(pv.radSampling)
@@ -946,6 +1040,65 @@ QQC2.Pane {
                     pane: pv; key: "r_max_tokens"; help: pv.h("r_max_tokens"); placeholderText: "model's"
                     Layout.fillWidth: true; Layout.minimumWidth: Kirigami.Units.gridUnit * 4
                 }
+            }
+        }
+    }
+
+    // ===================================================== save profile (every backend)
+    Kirigami.Dialog {
+        id: profileDlg
+        readonly property string name: nameField.text.trim()
+        readonly property bool replaces: profileBox.items.indexOf(name) >= 0
+        function show() {
+            nameField.text = profileBox.chosen
+            open()
+            nameField.forceActiveFocus()
+            nameField.selectAll()
+        }
+        function save() {
+            if (!name) return
+            pv.act("saveProfile", { name: name })
+            profileBox.chosen = name
+            close()
+        }
+
+        title: "Save profile"
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        customFooterActions: [
+            Kirigami.Action {
+                text: profileDlg.replaces ? "Replace" : "Save"
+                icon.name: "document-save"
+                enabled: profileDlg.name !== ""
+                onTriggered: profileDlg.save()
+            },
+            Kirigami.Action {
+                text: "Cancel"
+                icon.name: "dialog-cancel"
+                onTriggered: profileDlg.close()
+            }
+        ]
+
+        ColumnLayout {
+            spacing: Kirigami.Units.largeSpacing
+            QQC2.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: "The current load options of " + (pd.model || "") + " on this "
+                      + (pd.showMon2 ? "GPU pair" : "GPU") + " are saved under this name."
+            }
+            QQC2.TextField {
+                id: nameField
+                Layout.fillWidth: true
+                placeholderText: "Profile name"
+                onAccepted: profileDlg.save()
+            }
+            QQC2.Label {
+                visible: profileDlg.replaces
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: Kirigami.Theme.neutralTextColor
+                text: "A profile named \"" + profileDlg.name + "\" exists: saving replaces it."
             }
         }
     }

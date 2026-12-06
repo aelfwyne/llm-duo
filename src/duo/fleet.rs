@@ -84,14 +84,27 @@ pub fn pin_name_for(path: &str) -> String {
     clean_name(n.strip_suffix(".rad").unwrap_or(n))
 }
 
-/// The name a pane's model is pinned under: the name of an existing pin of the same model on the
-/// same card(s), so re-pinning offers to replace it even after it was renamed, else `default`.
-/// With several such pins, the one named `default` wins, then the first by name.
-pub fn pin_target_name(pins: &Map<String, Value>, dev_key: &str, model: &str, default: &str) -> String {
+/// The default pin name: the model's (pin_name_for), with the saved profile the pane's options
+/// match after it, so each profile of a model gets a pin of its own.
+pub fn pin_default_name(path: &str, profile: Option<&str>) -> String {
+    let base = pin_name_for(path);
+    match profile.map(clean_name).filter(|p| !p.is_empty()) {
+        Some(pr) => format!("{base}-{pr}"),
+        None => base,
+    }
+}
+
+/// The name a pane's model is pinned under: the name of an existing pin of the same model, card(s)
+/// and profile (None: a pin made from no saved profile), so re-pinning offers to replace it even
+/// after it was renamed, else `default`. With several such pins, the one named `default` wins,
+/// then the first by name.
+pub fn pin_target_name(pins: &Map<String, Value>, dev_key: &str, model: &str, profile: Option<&str>, default: &str) -> String {
     let src = |p: &Value, k: &str| p.pointer(&format!("/src/{k}")).and_then(|v| v.as_str()).map(String::from);
     let mut same: Vec<&String> = pins
         .iter()
-        .filter(|(_, p)| src(p, "dev_key").as_deref() == Some(dev_key) && src(p, "model").as_deref() == Some(model))
+        .filter(|(_, p)| {
+            src(p, "dev_key").as_deref() == Some(dev_key) && src(p, "model").as_deref() == Some(model) && src(p, "profile").as_deref() == profile
+        })
         .map(|(n, _)| n)
         .collect();
     same.sort();
@@ -186,6 +199,27 @@ pub fn flag_value(flags: &[String], flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// What a fleet keeps open on every card beside its models, MiB: kReserveQueues (8) kept queues
+/// of kQueueBytes (41 MiB) each, opened ahead of each load (core/fleet/fleet.cpp, Radiance 2.2.0).
+/// A model that has a card to itself and still finds no room gets 4 of them closed, not all.
+pub const FLEET_QUEUES_MIB: i64 = 8 * 41;
+
+/// The headroom a pin's model keeps in a fleet: `--gpu-headroom-mib`, Radiance's 96 without it.
+/// None with `--gpu-memory-mib`: the fleet leaves such a model out of the cards' headroom.
+pub fn pin_headroom_mib(flags: &[String]) -> Option<i64> {
+    if flag_value(flags, "--gpu-memory-mib").is_some() {
+        return None;
+    }
+    Some(flag_value(flags, "--gpu-headroom-mib").and_then(|v| v.parse().ok()).unwrap_or(96))
+}
+
+/// How much less of each card a model gets in a fleet than alone with headroom `own`, MiB: the
+/// fleet's kept queues, and the rise to the largest headroom of any model in it, which the fleet
+/// keeps free on every card (`Fleet::Fleet`, `headroom_`).
+pub fn fleet_reserve_mib(own: i64, pin_heads: &[i64]) -> i64 {
+    FLEET_QUEUES_MIB + pin_heads.iter().copied().fold(own, i64::max) - own
 }
 
 /// One pin's part of `rad-yaml` output.
@@ -314,8 +348,19 @@ pub struct FleetModel {
     pub keys: Vec<String>,
 }
 
+/// The warning when card 0's reserve is below the largest headroom of the fleet's models: Radiance
+/// uses it in place of theirs on that card (`Fleet::headroom_on`), so it lowers what they asked for.
+pub fn card_headroom_note(card_headroom: i64, pin_heads: &[i64]) -> Option<String> {
+    let most = pin_heads.iter().copied().max()?;
+    (card_headroom > 0 && card_headroom < most).then(|| {
+        format!(
+            "Card 0 headroom ({card_headroom} MiB) replaces the models' own Headroom on card 0, and the largest of those is {most} MiB: card 0 keeps less free than that model asks for. Raise Card 0 headroom to {most} or more, or set it to 0 to use the models' Headroom."
+        )
+    })
+}
+
 /// The whole fleet file. `server` is the fleet section's settings (`port`, `host_mib`,
-/// `disk_tier`, `load_timeout`, `warm_up`); `groups` its list of {kind, members}.
+/// `card_headroom_mib`, `disk_tier`, `load_timeout`, `warm_up`); `groups` its list of {kind, members}.
 pub fn fleet_yaml(server: &Opts, host: &str, key_env: Option<&str>, models: &[FleetModel], groups: &[Value]) -> String {
     let mut y = String::from("# Written by LLM Duo's Fleet mode; edits here are replaced on the next Load or Apply.\n");
     y += "server:\n";
@@ -329,6 +374,10 @@ pub fn fleet_yaml(server: &Opts, host: &str, key_env: Option<&str>, models: &[Fl
     let hm = i_of(server, "host_mib");
     if hm > 0 {
         mem.push(format!("  host-mib: {hm}"));
+    }
+    let ch = i_of(server, "card_headroom_mib");
+    if ch > 0 {
+        mem.push(format!("  card-headroom-mib: {{0: {ch}}}"));
     }
     let dt = s_of(server, "disk_tier");
     if !dt.is_empty() {
@@ -451,13 +500,14 @@ pub struct PinCheck {
     pub gen_note: Option<String>,
 }
 
-/// (errors, warnings) for a fleet about to start. `card_bytes`: the smallest card's VRAM;
+/// (errors, warnings, notes) for a fleet about to start: Start refuses errors and asks about
+/// warnings; notes only go in the Check report. `card_bytes`: the smallest card's VRAM;
 /// `cards`: how many there are; `host_budget_mib`: memory.host-mib or the default 75 % of RAM.
-pub fn check_pins(pins: &[PinCheck], cards: usize, card_bytes: f64, host_budget_mib: i64) -> (Vec<String>, Vec<String>) {
-    let (mut err, mut warn) = (vec![], vec![]);
+pub fn check_pins(pins: &[PinCheck], cards: usize, card_bytes: f64, host_budget_mib: i64) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut err, mut warn, mut notes) = (vec![], vec![], vec![]);
     if pins.is_empty() {
         err.push("No pinned model is enabled. Tick at least one in the list.".into());
-        return (err, warn);
+        return (err, warn, notes);
     }
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     for p in pins {
@@ -497,12 +547,25 @@ pub fn check_pins(pins: &[PinCheck], cards: usize, card_bytes: f64, host_budget_
             ));
         }
     }
+    // Radiance counts a model's pinned memory when that model loads (MULTIMODEL.md §6.5), so only
+    // a pin that alone is over the budget can never load; the total of all pins is a worst case
+    let gib = |m: i64| m as f64 / 1024.0;
+    for p in pins {
+        if host_budget_mib > 0 && p.host_mib > host_budget_mib {
+            warn.push(format!(
+                "{}: its Prefix cache and Host pool pin {:.1} GiB of host RAM, more than the fleet's whole host budget ({:.1} GiB). Radiance waits for that room and then gives up, so this model never loads. Lower them on the pane and re-pin, or raise Host memory.",
+                p.name,
+                gib(p.host_mib),
+                gib(host_budget_mib)
+            ));
+        }
+    }
     let host: i64 = pins.iter().map(|p| p.host_mib).sum();
     if host_budget_mib > 0 && host > host_budget_mib {
-        warn.push(format!(
-            "The pins' prefix caches and host pools pin {:.1} GiB of host RAM together, over the fleet's host budget ({:.1} GiB). Parked copies share that budget, so models will unload rather than park; lower Prefix cache on some pins or raise Host memory.",
-            host as f64 / 1024.0,
-            host_budget_mib as f64 / 1024.0
+        notes.push(format!(
+            "All pins' Prefix caches and Host pools add up to {:.1} GiB, over the host budget ({:.1} GiB). Radiance counts only the models loaded at the time: a load that finds too little room waits for it, and gives up only when every other model is unloaded and there is still too little.",
+            gib(host),
+            gib(host_budget_mib)
         ));
     }
     let with = pins.iter().filter(|p| p.priority.is_some()).count();
@@ -512,7 +575,7 @@ pub fn check_pins(pins: &[PinCheck], cards: usize, card_bytes: f64, host_budget_
                 .into(),
         );
     }
-    (err, warn)
+    (err, warn, notes)
 }
 
 pub const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -597,13 +660,29 @@ mod tests {
         pins.insert("other".into(), pin("R9700", "x.rad"));
         let d = "Nemotron-3.5-Embed-1B-BF16";
         // renamed pin of the same model on the same card: its name, so Replace is offered
-        assert_eq!(pin_target_name(&pins, "R9700", "Nemotron-3.5-Embed-1B-BF16", d), "Nemotron-Embed");
+        assert_eq!(pin_target_name(&pins, "R9700", "Nemotron-3.5-Embed-1B-BF16", None, d), "Nemotron-Embed");
         // other card kind or model: the default name
-        assert_eq!(pin_target_name(&pins, "DUAL:R9700", "Nemotron-3.5-Embed-1B-BF16", d), d);
-        assert_eq!(pin_target_name(&pins, "R9700", "y.rad", "y"), "y");
+        assert_eq!(pin_target_name(&pins, "DUAL:R9700", "Nemotron-3.5-Embed-1B-BF16", None, d), d);
+        assert_eq!(pin_target_name(&pins, "R9700", "y.rad", None, "y"), "y");
         // a pin under the default name as well: that one
         pins.insert(d.into(), pin("R9700", "Nemotron-3.5-Embed-1B-BF16"));
-        assert_eq!(pin_target_name(&pins, "R9700", "Nemotron-3.5-Embed-1B-BF16", d), d);
+        assert_eq!(pin_target_name(&pins, "R9700", "Nemotron-3.5-Embed-1B-BF16", None, d), d);
+    }
+
+    #[test]
+    fn profiles_pin_separately() {
+        let pin = |profile: Option<&str>| json!({"src": {"dev_key": "DUAL:R9700", "model": "ds.rad", "profile": profile}});
+        let mut pins = Map::new();
+        pins.insert("ds-long".into(), pin(Some("long")));
+        // another profile of the same model and cards: its own name, not the first profile's pin
+        assert_eq!(pin_target_name(&pins, "DUAL:R9700", "ds.rad", Some("fast"), "ds-fast"), "ds-fast");
+        // the same profile again: its pin, so Replace is offered
+        assert_eq!(pin_target_name(&pins, "DUAL:R9700", "ds.rad", Some("long"), "ds-long"), "ds-long");
+        // options in no profile: not a profile's pin
+        assert_eq!(pin_target_name(&pins, "DUAL:R9700", "ds.rad", None, "ds"), "ds");
+        assert_eq!(pin_default_name("/m/dark-scarlett-27b-iq8r-dflash.rad", Some("Dark Scarlett")), "dark-scarlett-27b-iq8r-dflash-Dark-Scarlett");
+        assert_eq!(pin_default_name("/m/ds.rad", None), "ds");
+        assert_eq!(pin_default_name("/m/ds.rad", Some("  ")), "ds");
     }
 
     #[test]
@@ -616,6 +695,14 @@ mod tests {
         assert_eq!(f, v(&["--model", "/m/x.rad", "--max-model-len", "1000", "--tp", "2"]));
         assert_eq!(pin_tp(&f), 2);
         assert_eq!(pin_tp(&v(&["--model", "a"])), 1);
+        assert_eq!(pin_headroom_mib(&v(&["--model", "a"])), Some(96));
+        assert_eq!(pin_headroom_mib(&v(&["--gpu-headroom-mib", "512"])), Some(512));
+        assert_eq!(pin_headroom_mib(&v(&["--gpu-headroom-mib=512", "--gpu-memory-mib", "9000"])), None);
+        // queues only while no pin keeps more headroom than this pane
+        assert_eq!(fleet_reserve_mib(256, &[96, 256, 128]), 328);
+        assert_eq!(fleet_reserve_mib(256, &[]), 328);
+        // a pin with 512 raises every card's headroom by 256 for this model
+        assert_eq!(fleet_reserve_mib(256, &[96, 512]), 328 + 256);
     }
 
     #[test]
@@ -672,7 +759,7 @@ mod tests {
     fn whole_file() {
         let a = FleetModel { name: "a".into(), body: split_rad_yaml(RAD_YAML).body, keys: v(&["    aliases: [default]"]) };
         let b = FleetModel { name: "b".into(), body: v(&["    model: /y.rad"]), keys: vec![] };
-        let server = json!({"port": 8000, "host_mib": 40960, "disk_tier": "/mnt/1TB/rad cache", "load_timeout": "", "warm_up": false});
+        let server = json!({"port": 8000, "host_mib": 40960, "card_headroom_mib": 768, "disk_tier": "/mnt/1TB/rad cache", "load_timeout": "", "warm_up": false});
         let groups = vec![json!({"kind": "exclusive", "members": ["a", "b"]}), json!({"kind": "together", "members": ["a", "gone"]})];
         let y = fleet_yaml(server.as_object().unwrap(), "0.0.0.0", Some("RADIANCE_API_KEY"), &[a, b], &groups);
         let want = "# Written by LLM Duo's Fleet mode; edits here are replaced on the next Load or Apply.
@@ -683,6 +770,7 @@ server:
 cards: all
 memory:
   host-mib: 40960
+  card-headroom-mib: {0: 768}
   disk-tier: \"/mnt/1TB/rad cache\"
 scheduler:
   warm-up: false
@@ -706,9 +794,21 @@ groups:
         assert!(bare.contains("scheduler:\n  warm-up: false\n"), "{bare}");
         let on = fleet_yaml(json!({"warm_up": true}).as_object().unwrap(), "h", None, &[], &[]);
         assert!(!on.contains("warm-up"), "{on}");
+        // 0 (or cleared) leaves card 0's reserve out; a change needs a restart
+        let off = fleet_yaml(json!({"card_headroom_mib": 0}).as_object().unwrap(), "h", None, &[], &[]);
+        assert!(!off.contains("memory:"), "{off}");
+        assert_eq!(restart_sections(&y, &y.replace("{0: 768}", "{0: 1024}")), v(&["memory"]));
         let y2 = y.replace("port: 8000", "port: 8001");
         assert_eq!(restart_sections(&y, &y2), v(&["server"]));
         assert!(restart_sections(&y, &y.replace("model: /y.rad", "model: /z.rad")).is_empty());
+    }
+
+    #[test]
+    fn card_headroom_below_a_model() {
+        assert!(card_headroom_note(768, &[256, 1024]).unwrap().contains("1024 MiB"));
+        assert_eq!(card_headroom_note(768, &[256, 768]), None);
+        assert_eq!(card_headroom_note(0, &[1024]), None);
+        assert_eq!(card_headroom_note(768, &[]), None);
     }
 
     #[test]
@@ -724,15 +824,19 @@ groups:
             priority: pr,
             gen_note: None,
         };
-        let (e, w) = check_pins(&[pc("a", &["default"], 1, 0.0, 0, None), pc("b", &[], 2, 0.0, 0, None)], 2, 32.0 * GIB, 60000);
-        assert!(e.is_empty() && w.is_empty(), "{e:?} {w:?}");
-        let (e, w) = check_pins(&[pc("a", &["b"], 3, 40.0 * GIB, 40000, Some(1)), pc("b", &[], 1, 0.0, 30000, None)], 2, 32.0 * GIB, 60000);
+        let (e, w, n) = check_pins(&[pc("a", &["default"], 1, 0.0, 0, None), pc("b", &[], 2, 0.0, 0, None)], 2, 32.0 * GIB, 60000);
+        assert!(e.is_empty() && w.is_empty() && n.is_empty(), "{e:?} {w:?} {n:?}");
+        let (e, w, n) = check_pins(&[pc("a", &["b"], 3, 40.0 * GIB, 40000, Some(1)), pc("b", &[], 1, 0.0, 30000, None)], 2, 32.0 * GIB, 60000);
         assert_eq!(e.len(), 2, "{e:?}"); // 'b' twice, tp 3
-        assert_eq!(w.len(), 4, "{w:?}"); // no default, claim, host, priority
+        assert_eq!(w.len(), 3, "{w:?}"); // no default, claim, priority
+        assert_eq!(n.len(), 1, "{n:?}"); // 70 000 MiB together: a note, not a question at Start
+        // one pin alone over the budget never loads: asked about at Start
+        let (_, w, _) = check_pins(&[pc("default", &[], 1, 0.0, 70000, None)], 2, 32.0 * GIB, 60000);
+        assert!(w.len() == 1 && w[0].starts_with("default: its Prefix cache"), "{w:?}");
         assert!(!check_pins(&[], 2, 0.0, 0).0.is_empty());
         let mut g = pc("default", &[], 1, 0.0, 0, None);
         g.gen_note = Some("Batch tokens 16,384 is below".into());
-        let (e, w) = check_pins(&[g], 2, 32.0 * GIB, 60000);
+        let (e, w, _) = check_pins(&[g], 2, 32.0 * GIB, 60000);
         assert!(e.is_empty() && w.len() == 1 && w[0].starts_with("default: Batch tokens"), "{e:?} {w:?}");
     }
 

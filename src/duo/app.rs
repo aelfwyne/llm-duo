@@ -39,6 +39,8 @@ pub enum Pending {
     ConvReplace,
     LoadAnyway(usize),
     LoadTreeI8(usize),
+    /// yes: set Draft window to fixed (Radiance refuses adaptive beside the chosen drafting), then load
+    LoadDraftWindowFixed(usize),
     ConvDeleteUnfinished(PathBuf),
     ConvCloseRunning,
     ConvNoCalib(bool),
@@ -49,6 +51,10 @@ pub enum Pending {
     FleetPin { name: String, pin: Value },
     FleetLoadAnyway,
     FleetRestart,
+    /// yes: delete that saved profile of a (GPU, model)
+    ProfileDelete { dev: String, rel: String, name: String },
+    /// yes: load the profile although the current options are in no profile
+    ProfileLoad { p: usize, name: String },
 }
 
 pub struct App {
@@ -664,10 +670,27 @@ impl App {
                     self.load(p);
                 }
             }
+            Pending::LoadDraftWindowFixed(p) => {
+                if yes {
+                    self.set_var_notify(p, "r_draft_window", Value::from("fixed"));
+                    self.load(p);
+                }
+            }
             Pending::LoadAnyway(p) => {
                 if yes {
                     self.panes[p].load_confirmed = true;
                     self.load(p);
+                }
+            }
+            Pending::ProfileDelete { dev, rel, name } => {
+                if yes {
+                    self.settings.del_profile(&dev, &rel, &name);
+                    self.set_top_status(format!("Deleted profile \"{name}\" of {rel}"));
+                }
+            }
+            Pending::ProfileLoad { p, name } => {
+                if yes {
+                    self.load_profile(p, &name, true);
                 }
             }
             Pending::ConvReplace => {
@@ -906,6 +929,7 @@ impl App {
             "vramPct": pane.vram_pct, "vramPct2": pane.vram_pct2, "showMon2": dual_active,
             "dualNote": pane.dual_note,
             "models": pane.models, "model": pane.model_var, "modelInfo": pane.model_info,
+            "profiles": self.profile_names(p),
             "running": running,
             "vars": vars,
             "mmprojValues": pane.mmproj_values, "mtpValues": pane.mtp_values, "mtpEnabled": pane.mtp_enabled,
@@ -978,6 +1002,9 @@ impl App {
                 "rCvec": super::radiance::RAD_CVEC, "rStateDtype": super::radiance::RAD_STATE_DTYPE,
                 "rPrefetch": super::radiance::RAD_PREFETCH, "rAttnSplit": super::radiance::RAD_ATTN_SPLIT,
                 "rP2p": super::radiance::RAD_P2P,
+                "rOffOn": super::radiance::RAD_OFF_ON, "rSpanPass": super::radiance::RAD_SPAN_PASS,
+                "rPrefixResume": super::radiance::RAD_PREFIX_RESUME, "rDraftVerify": super::radiance::RAD_DRAFT_VERIFY,
+                "rDraftDepth": super::radiance::RAD_DRAFT_DEPTH,
             },
         })
     }
@@ -1002,6 +1029,9 @@ impl App {
                     self.set_var(p, &key, &val);
                 }
                 "selectModel" => self.select_model(p, &s("model")),
+                "saveProfile" => self.save_profile(p, &s("name")),
+                "loadProfile" => self.load_profile(p, &s("name"), false),
+                "deleteProfile" => self.delete_profile(p, &s("name")),
                 "fit" => self.fit_context(p),
                 "load" => self.load(p),
                 "stop" => self.stop(p, false, true),
